@@ -443,6 +443,20 @@ describe('文件消息真的走到推送点(真回路)', () => {
     expect(coreMedia.read(handles[1]!)?.bytes).toEqual(Buffer.from('%PDF-1.5\n原件内容'));
     expect(await tool.handler({ attachment_id: 'FILE-99' }, {} as never)).toMatchObject({ failed: true });
     expect(await tool.handler({ attachment_id: '1' }, {} as never)).toMatchObject({ failed: true });
+
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'forwarded' } };
+    const draft = mod.tools().find((t) => t.name === 'qq2_draft')!;
+    const confirm = mod.tools().find((t) => t.name === 'qq2_confirm')!;
+    expect(await draft.handler({ to: `private:${PEER}`, file: 'FILE-2' }, {} as never)).toContain('需求终版.pdf');
+    expect(await confirm.handler({ decision: 'send' }, {} as never)).toContain('[桥确认');
+    expect(mock.outbox).toEqual([{
+      action: 'upload_private_file',
+      params: {
+        user_id: PEER,
+        file: `base64://${Buffer.from('%PDF-1.5\n原件内容').toString('base64')}`,
+        name: '需求终版.pdf',
+      },
+    }]);
   });
 
   it('私聊文件段(段里没地址,要问协议端):同样拿到内容 —— 这正是实测里最要紧的一条', async () => {

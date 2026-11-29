@@ -146,8 +146,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         en: 'Chooses how group-chat messages reach you — batch (default), focus, digest or sleep; for digest also sets the window in minutes. Written back to config and kept across a restart.',
       },
       qq2_draft: {
-        zh: '起草一条 QQ 消息(文字、图片或引用回复),先暂存不发;本轮结束还没确认就作废。',
-        en: 'Drafts a QQ message (text, image or quote reply) and holds it unsent; an unconfirmed draft is dropped at end of turn.',
+        zh: '暂存一条 QQ 消息或一个文件。确认后才发送，未确认的草稿在本轮结束时作废。',
+        en: 'Stages a QQ message or file. Confirm to send it. An unconfirmed draft is dropped at the end of the turn.',
       },
       qq2_confirm: {
         zh: '处理最近一份草稿:发出去,或者作废。',

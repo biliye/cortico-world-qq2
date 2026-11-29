@@ -16,6 +16,7 @@ import { QQ2World } from '../src/world.ts';
 import { SPLIT_DEFAULTS } from '../src/config.ts';
 
 const GROUP = 10001;
+const FRIEND = 6001;
 const SELF = 5000;
 
 /** 他给的那段真实草稿:空行分段,段落里还有第二个句子 —— 应拆成 4 条。 */
@@ -89,7 +90,7 @@ async function boot(split: Partial<typeof SPLIT_DEFAULTS> = {}): Promise<void> {
   mod = new QQ2World({
     wsUrl: `ws://127.0.0.1:${port}`,
     groups: [GROUP],
-    privates: [],
+    privates: [FRIEND],
     token: '',
     dataDir,
     // 间隔设 0:这是测拆句,不是测节奏
@@ -141,6 +142,107 @@ afterEach(async () => {
   await mod.stop();
   await mock.close();
   rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('普通文件草稿', () => {
+  const filename = '报告.zip';
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 255]);
+
+  it.each([
+    ['NapCat', `group:${GROUP}`, 'upload_group_file', { group_id: GROUP }, 'log:archive'],
+    ['SnowLuma', `private:${FRIEND}`, 'upload_private_file', { user_id: FRIEND }, 'mem:output/report.zip'],
+  ] as const)('%s 的上传参数、确认与本地回录', async (_, to, action, target, handle) => {
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'qq-file-id' } };
+    host.blobs.set(handle, { bytes: Buffer.from(bytes), mime: 'application/zip' });
+    const draft = await tool('qq2_draft').handler({ to, file: handle, filename }, bareCtx);
+    expect(draft).toContain(filename);
+    expect(draft).toContain('6 B');
+    expect(mock.outbox).toHaveLength(0);
+    host.blobs.get(handle)!.bytes.fill(0); // 确认发送的是起草时核对过的内容。
+
+    const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    expect(receipt).toContain('[桥确认');
+    expect(mock.outbox).toEqual([{
+      action,
+      params: { ...target, file: `base64://${bytes.toString('base64')}`, name: filename },
+    }]);
+    expect(host.selfEvents()).toHaveLength(1);
+    expect(host.selfEvents()[0].event.text).toContain(filename);
+    expect(host.selfEvents()[0].event.meta).toMatchObject({ file_id: 'qq-file-id' });
+    expect(host.selfEvents()[0].event.meta).not.toHaveProperty('message_id');
+    expect(host.selfEvents()[0].opts?.deliver).toBe(false);
+    expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('no draft');
+    expect(mock.outbox).toHaveLength(1);
+  });
+
+  it.each(['cancel', 'turn end'])('%s 丢弃草稿', async (discard) => {
+    host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
+    await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:archive', filename }, bareCtx);
+    if (discard === 'cancel') await tool('qq2_confirm').handler({ decision: 'cancel' }, bareCtx);
+    else mod.onTurnEnded();
+    expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('no draft');
+    expect(mock.outbox).toHaveLength(0);
+  });
+
+  it('拒绝路径、空文件、超限文件、混合发送及监听名单外的目标', async () => {
+    const args = { to: `group:${GROUP}`, file: 'log:archive', filename };
+    host.blobs.set(args.file, { bytes, mime: 'application/zip' });
+    for (const invalid of [
+      { to: 'private:1234' }, { to: undefined }, { text: '附言' }, { image: 'IMG-1' },
+      { reply_to: '123' }, { filename: '../other.zip' }, { filename: undefined },
+      { file: 'C:\\local.zip' }, { file: 'https://example.com/file.zip' },
+    ]) {
+      expect(await tool('qq2_draft').handler({ ...args, ...invalid }, bareCtx)).toMatch(/\[(bad input|send failed)\]/);
+    }
+    for (const size of [0, 10 * 1024 * 1024 + 1]) {
+      host.blobs.set(args.file, { bytes: Buffer.alloc(size), mime: 'application/zip' });
+      expect(await tool('qq2_draft').handler(args, bareCtx)).toContain('不能超过 10 MiB');
+    }
+    expect(mock.outbox).toHaveLength(0);
+  });
+
+  it.each([
+    [{ status: 'ok', retcode: 0, data: { file_id: null } }, '[已入队'],
+    [{ status: 'async', retcode: 1, data: null }, '[已入队'],
+    [{ status: 'failed', retcode: 1404, message: '不支持的api' }, '当前 OneBot 桥不支持'],
+    [{ status: 'failed', retcode: 1200, wording: '群文件已上传，发布失败' }, '群文件已上传，发布失败'],
+  ] as const)('桥回执 %j 只提交一次', async (reply, expected) => {
+    mock.fileUploadReply = reply;
+    host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
+    await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:archive', filename }, bareCtx);
+    expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain(expected);
+    expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('no draft');
+    expect(mock.outbox).toHaveLength(1);
+    expect(host.selfEvents()).toHaveLength(0);
+  });
+
+  it('超时后不重发，也不会在回执里泄露 Base64 文件内容', async () => {
+    host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
+    await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:archive', filename }, bareCtx);
+    const call = vi.fn(async () => { throw new Error(`超时 base64://${bytes.toString('base64')}`); });
+    stubDriver(call);
+    const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    expect(receipt).toContain('[未知');
+    expect(receipt).not.toContain(bytes.toString('base64'));
+    expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('no draft');
+    expect(call).toHaveBeenCalledOnce();
+  });
+
+  it('上传在途时重复确认不会提交第二次', async () => {
+    mock.holdSendReplies = true;
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'file-once' } };
+    host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
+    await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:archive', filename }, bareCtx);
+    const sending = tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    try {
+      await vi.waitFor(() => expect(mock.outbox).toHaveLength(1));
+      expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('[已入队');
+      expect(mock.outbox).toHaveLength(1);
+    } finally {
+      mock.releaseSendReplies();
+    }
+    expect(await sending).toContain('[桥确认');
+  });
 });
 
 describe('一条草稿拆成几条发(真回路)', () => {

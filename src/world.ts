@@ -52,7 +52,7 @@ import {
   sameConversation,
   type Conv,
 } from './onebot/conversation.ts';
-import { OneBotDriver, type OneBotEvent } from './onebot/driver.ts';
+import { OneBotDriver, RETCODE_UNSUPPORTED_ACTION, type OneBotEvent } from './onebot/driver.ts';
 import { HISTORY_TOOL_DECLS, createHistoryTools } from './onebot/history-tools.ts';
 import { detectImageMime, MIME_EXT } from './onebot/image-download.ts';
 import {
@@ -95,6 +95,8 @@ const MAX_FORWARD_IMAGES = 12;
  * 只给发送这一路放宽:查历史、取消息那种读操作失败得快一点更好,读错了重来没有副作用。
  */
 const SEND_TIMEOUT_MS = 30_000;
+const FILE_SEND_TIMEOUT_MS = 90_000;
+const MAX_OUTGOING_FILE_BYTES = 10 * 1024 * 1024;
 
 type SendResult = { state: 'queued' | 'confirmed' | 'unknown' | 'failed'; receipt: string; ids: string[] };
 
@@ -173,7 +175,7 @@ const MODE_DECL: Omit<ToolDef, 'handler'> = {
 const DRAFT_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq2_draft',
   description:
-    'Stage a QQ message without sending. This ends the current tool sequence so you can review the draft and any newly arrived user events once before calling confirm (send or cancel). An unconfirmed draft is discarded at end of turn.',
+    'Stage a QQ message or file without sending. This ends the current tool sequence so you can review the draft and any newly arrived user events once before calling confirm (send or cancel). An unconfirmed draft is discarded at end of turn.',
   tags: ['speak'],
   barrierAfter: true,
   parameters: {
@@ -192,6 +194,14 @@ const DRAFT_DECL: Omit<ToolDef, 'handler'> = {
           + 'did not keep it), a log: handle from a [blob ...] line you saw, or a mem: handle of one kept '
           + 'in your workspace. Prefer mem: for pictures you want to keep sending; IMG-N stops working '
           + 'when the image cache is cleared.',
+      },
+      file: {
+        type: 'string',
+        description: 'Send one file (up to 10 MiB) to an explicit target. Use a FILE-N id or a log: or mem: attachment handle. Leave text, image and reply_to empty.',
+      },
+      filename: {
+        type: 'string',
+        description: 'Filename shown in QQ, including the extension. Required for a log: or mem: handle; a FILE-N id defaults to its original name.',
       },
       reply_to: {
         type: 'string',
@@ -543,6 +553,7 @@ interface PendingDraft {
   replyMessageId?: number | string;
   /** 要发送的图片的句柄(`log:` 她看见过的 / `mem:` 她收藏的);无=纯文本 */
   imageRef?: string;
+  file?: { name: string; bytes: Buffer };
 }
 
 interface ForwardNode {
@@ -2577,7 +2588,10 @@ export class QQ2World implements World {
         const rawText = typeof args.text === 'string' ? args.text : '';
         const imageArg =
           typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
-        if (!rawText.trim() && !imageArg) return '[bad input] provide at least one of text or image';
+        const fileArg = typeof args.file === 'string' ? args.file.trim() : '';
+        if (args.file !== undefined && !fileArg) return '[bad input] file must be a FILE-N, log: or mem: reference';
+        if (!fileArg && args.filename !== undefined) return '[bad input] filename requires file';
+        if (!rawText.trim() && !imageArg && !fileArg) return '[bad input] provide text, image or file';
         // 纯空白正文视为不带字(避免只发图时混进一个空白 text 段)
         const text = rawText.trim() ? rawText : '';
 
@@ -2586,6 +2600,9 @@ export class QQ2World implements World {
           args.reply_to !== undefined && args.reply_to !== null && String(args.reply_to) !== ''
             ? String(args.reply_to).trim().replace(/^#/, '')
             : undefined;
+        if (fileArg && (!toArg || text || imageArg || replyToId !== undefined)) {
+          return '[bad input] a file draft requires an explicit to and cannot include text, image or reply_to';
+        }
 
         const target = this.resolveTarget(toArg, replyToId);
         if ('error' in target) return `[send failed] ${target.error}`;
@@ -2605,6 +2622,14 @@ export class QQ2World implements World {
         // 并用字节内容弹出已有的识别描述作为 preview(省一次 qq2_view_image)。
         let imageRef: string | undefined;
         let previewLine = '';
+        let file: PendingDraft['file'];
+        if (fileArg) {
+          const staged = await this.stageFile(fileArg, args.filename, host);
+          if ('error' in staged) return staged.error;
+          file = staged;
+          previewLine = `File: ${file.name} (${formatBytes(file.bytes.byteLength)})`;
+          if (this.sendingDraft) return '[已入队] 上一份草稿正在发送，等待原调用返回后再起草。';
+        }
         if (imageArg) {
           const imgId = parseImageId(imageArg);
           if (imgId) {
@@ -2628,7 +2653,7 @@ export class QQ2World implements World {
           }
         }
 
-        this.pendingDraft = { target, text, replyMessageId: rep.mid, imageRef };
+        this.pendingDraft = { target, text, replyMessageId: rep.mid, imageRef, file };
         this.lastSendReceipt = null;
 
         // 排出当下已积、尚未投递的QQ会话事件(consume-once)。正文不能伪装成
@@ -2638,7 +2663,7 @@ export class QQ2World implements World {
         ctx.queueExternalEvents?.(drained);
 
         const lines = [`[draft staged → ${this.targetDesc(target)}]`];
-        lines.push(text.trim() ? `Text: ${text}` : '(image only, no text)');
+        if (!file) lines.push(text ? `Text: ${text}` : '(image only, no text)');
         if (previewLine) lines.push(previewLine);
         lines.push(
           '',
@@ -2650,6 +2675,87 @@ export class QQ2World implements World {
         return lines.join('\n');
       },
     };
+  }
+
+  private async stageFile(
+    ref: string,
+    filename: unknown,
+    host: WorldHost,
+  ): Promise<NonNullable<PendingDraft['file']> | { error: string }> {
+    const fileId = /^FILE-\d+$/i.test(ref) ? ref.toUpperCase() : undefined;
+    if (!fileId && !/^(?:log|mem):.+$/.test(ref)) {
+      return { error: '[bad input] file must be a FILE-N, log: or mem: reference' };
+    }
+    const name = typeof filename === 'string' ? filename.trim() : '';
+    if (!fileId && !name) return { error: '[bad input] filename is required for an attachment handle' };
+    let original: { bytes: Uint8Array; name?: string } | null | undefined;
+    try {
+      original = fileId ? await this.files?.readOriginal(fileId) : host.blob(ref);
+    } catch (e) {
+      return { error: `[send failed] 无法读取文件: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    if (!original) return { error: '[send failed] 文件原件不可用，请检查附件句柄或 QQ2 文件缓存。' };
+    const displayName = filename === undefined ? original.name : name;
+    // 两个桥接端都接收显示名。只传一个文件名，避免被平台解释为路径。
+    if (!displayName || /[<>:"/\\|?*\x00-\x1f\x7f]/.test(displayName) || /[. ]$/.test(displayName)
+      || Buffer.byteLength(displayName, 'utf8') > 255) {
+      return { error: '[bad input] filename must be a valid filename of at most 255 UTF-8 bytes, with no path' };
+    }
+    if (!original.bytes.byteLength || original.bytes.byteLength > MAX_OUTGOING_FILE_BYTES) {
+      return { error: '[send failed] 文件必须非空，且不能超过 10 MiB。' };
+    }
+    // mem: 可以改写。确认时上传起草时核对过的这份字节。
+    return { name: displayName, bytes: Buffer.from(original.bytes) };
+  }
+
+  private async sendFileToTarget(
+    target: Conv,
+    file: NonNullable<PendingDraft['file']>,
+    host: WorldHost,
+    driver: OneBotDriver,
+  ): Promise<string> {
+    const allowed = this.resolveTarget(`${target.kind}:${target.id}`, undefined);
+    if ('error' in allowed) throw new Error(allowed.error);
+
+    const action = target.kind === 'group' ? 'upload_group_file' : 'upload_private_file';
+    const recipient = target.kind === 'group' ? { group_id: target.id } : { user_id: target.id };
+    const dest = this.targetDesc(target);
+    let data: { file_id?: unknown } | null;
+    try {
+      data = await driver.callApi(action, {
+        ...recipient,
+        file: `base64://${file.bytes.toString('base64')}`,
+        name: file.name,
+      }, FILE_SEND_TIMEOUT_MS) as typeof data;
+    } catch (e) {
+      const why = (e instanceof Error ? e.message : String(e))
+        .replace(/base64:\/\/[A-Za-z0-9+/=]+/g, '[文件数据]').slice(0, 400);
+      if (why === `${action}: WS未连接`) throw e;
+      if (e instanceof Error && 'retcode' in e && e.retcode === RETCODE_UNSUPPORTED_ACTION) {
+        return `[发送失败 → ${dest}] 当前 OneBot 桥不支持 ${action}，未上传文件。\n${why}`;
+      }
+      // Bridge errors can occur after the bytes were uploaded or the chat post was submitted.
+      return `[未知 → ${dest}] 文件「${file.name}」未拿到成功回执: ${why}\n先核对 QQ 聊天记录或群文件，别直接重发。`;
+    }
+
+    const fileId = typeof data?.file_id === 'string' ? data.file_id.trim() : '';
+    if (!fileId) {
+      return `[已入队 → ${dest}] 桥已受理文件「${file.name}」，但未返回文件 ID。先核对 QQ，别直接重发。`;
+    }
+    const receipt = `[桥确认 → ${dest}] 已发送文件「${file.name}」（${formatBytes(file.bytes.byteLength)}）。`;
+    try {
+      await host.pushEvent({
+        type: 'qq.self',
+        source: EVENT_SOURCE,
+        ts: nowIso(this.timezone),
+        text: `[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: [文件 ${file.name} · ${formatBytes(file.bytes.byteLength)}]`,
+        senderKey: String(driver.identity?.selfId ?? 'self'),
+        meta: { conv: target, user_id: driver.identity?.selfId, sender_name: driver.identity?.nickname, file_id: fileId },
+      }, { deliver: false });
+    } catch {
+      return `${receipt}\n本地回录失败，别重发。`;
+    }
+    return receipt;
   }
 
   private confirmTool(): ToolDef {
@@ -2672,7 +2778,13 @@ export class QQ2World implements World {
         if (args.decision === 'send') {
           this.sendingDraft = true;
           try {
-            // 发送时才把字节取回来(草稿只记引用;取消的草稿一次都不读)
+            if (draft.file) {
+              const receipt = await this.sendFileToTarget(draft.target, draft.file, host, driver);
+              if (this.pendingDraft === draft) this.pendingDraft = null;
+              this.lastSendReceipt = receipt;
+              return receipt;
+            }
+            // 图片草稿只记引用，发送时再取回字节。
             let imageBytes: Uint8Array | undefined;
             let imageMime: string | undefined;
             if (draft.imageRef) {
