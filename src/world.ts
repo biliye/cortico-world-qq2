@@ -52,7 +52,7 @@ import {
   sameConversation,
   type Conv,
 } from './onebot/conversation.ts';
-import { OneBotDriver, RETCODE_UNSUPPORTED_ACTION, type OneBotEvent } from './onebot/driver.ts';
+import { OneBotDriver, OneBotNotConnectedError, RETCODE_UNSUPPORTED_ACTION, type OneBotEvent } from './onebot/driver.ts';
 import { HISTORY_TOOL_DECLS, createHistoryTools } from './onebot/history-tools.ts';
 import { detectImageMime, MIME_EXT } from './onebot/image-download.ts';
 import {
@@ -97,16 +97,14 @@ const MAX_FORWARD_IMAGES = 12;
 const SEND_TIMEOUT_MS = 30_000;
 const FILE_SEND_TIMEOUT_MS = 90_000;
 const MAX_OUTGOING_FILE_BYTES = 10 * 1024 * 1024;
-const DRAFT_SEND_IN_PROGRESS = '[已入队] 上一份草稿正在发送。请等待原调用返回。';
+const DRAFT_SEND_IN_PROGRESS = '[已入队] 草稿正在发送，未重复提交。在途发送无法撤回，请等待原调用返回。';
 
 type SendResult = { state: 'queued' | 'confirmed' | 'unknown' | 'failed'; receipt: string; ids: string[] };
 
-/** driver 只有协议端拒绝带 retcode；其余异常保守视作结果未知。 */
+/** 消息发送只有提交前未连接或桥明确拒绝才视为未发送。 */
 function definitelyNotSent(error: unknown): boolean {
-  return error instanceof Error && (
-    ('retcode' in error && typeof error.retcode === 'number')
-    || /^send_(group|private)_msg: WS未连接$/.test(error.message)
-  );
+  return error instanceof OneBotNotConnectedError
+    || (error instanceof Error && 'retcode' in error && typeof error.retcode === 'number');
 }
 
 /**
@@ -2730,9 +2728,9 @@ export class QQ2World implements World {
         name: file.name,
       }, FILE_SEND_TIMEOUT_MS) as typeof data;
     } catch (e) {
+      if (e instanceof OneBotNotConnectedError) throw e;
       const why = (e instanceof Error ? e.message : String(e))
         .replace(/base64:\/\/[A-Za-z0-9+/=]+/g, '[文件数据]').slice(0, 400);
-      if (why === `${action}: WS未连接`) throw e;
       if (e instanceof Error && 'retcode' in e && e.retcode === RETCODE_UNSUPPORTED_ACTION) {
         return `[发送失败 → ${dest}] 当前 OneBot 桥不支持 ${action}，未上传文件。\n${why}`;
       }
@@ -2744,13 +2742,14 @@ export class QQ2World implements World {
     if (!fileId) {
       return `[已入队 → ${dest}] 桥已受理文件「${file.name}」，但未返回文件 ID。先核对 QQ，别直接重发。`;
     }
-    const receipt = `[桥确认 → ${dest}] 已发送文件「${file.name}」（${formatBytes(file.bytes.byteLength)}）。`;
+    const fileLabel = `「${file.name}」（${formatBytes(file.bytes.byteLength)}）`;
+    const receipt = `[桥确认 → ${dest}] 桥已返回文件 ID，对应文件 ${fileLabel}。文件是否可见，以 QQ 聊天记录或群文件为准。`;
     try {
       await host.pushEvent({
         type: 'qq.self',
         source: EVENT_SOURCE,
         ts: nowIso(this.timezone),
-        text: `[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: [文件 ${file.name} · ${formatBytes(file.bytes.byteLength)}]`,
+        text: `[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: [桥已返回文件 ID] ${fileLabel}`,
         senderKey: String(driver.identity?.selfId ?? 'self'),
         meta: { conv: target, user_id: driver.identity?.selfId, sender_name: driver.identity?.nickname, file_id: fileId },
       }, { deliver: false });
@@ -2767,7 +2766,7 @@ export class QQ2World implements World {
         const host = this.host;
         const driver = this.driver;
         if (!host || !driver) return '[tool failed] QQ module not started';
-        if (this.sendingDraft) return '[已入队] 草稿正在发送，尚未拿到最终回执；未重复提交，不能撤回在途发送。';
+        if (this.sendingDraft) return DRAFT_SEND_IN_PROGRESS;
         const draft = this.pendingDraft;
         if (!draft) return this.lastSendReceipt
           ? `${this.lastSendReceipt}\n[no draft to confirm; 上次回执，未重复提交]`

@@ -15,6 +15,7 @@ import { MockNapCat } from './helpers/mock-napcat.ts';
 import { QQ2World } from '../src/world.ts';
 import { SPLIT_DEFAULTS } from '../src/config.ts';
 import type { FileLibrary } from '../src/files.ts';
+import { OneBotNotConnectedError, type OneBotDriver } from '../src/onebot/driver.ts';
 
 const GROUP = 10001;
 const FRIEND = 6001;
@@ -165,12 +166,14 @@ describe('普通文件草稿', () => {
 
     const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
     expect(receipt).toContain('[桥确认');
+    expect(receipt).toContain('桥已返回文件 ID');
+    expect(receipt).toContain('文件是否可见，以 QQ 聊天记录或群文件为准');
     expect(mock.outbox).toEqual([{
       action,
       params: { ...target, file: `base64://${bytes.toString('base64')}`, name: filename },
     }]);
     expect(host.selfEvents()).toHaveLength(1);
-    expect(host.selfEvents()[0].event.text).toContain(filename);
+    expect(host.selfEvents()[0].event.text).toContain(`[桥已返回文件 ID] 「${filename}」`);
     expect(host.selfEvents()[0].event.meta).toMatchObject({ file_id: 'qq-file-id' });
     expect(host.selfEvents()[0].event.meta).not.toHaveProperty('message_id');
     expect(host.selfEvents()[0].opts?.deliver).toBe(false);
@@ -249,18 +252,36 @@ describe('普通文件草稿', () => {
   });
 
   it.each([
-    [{ status: 'ok', retcode: 0, data: { file_id: null } }, '[已入队'],
-    [{ status: 'async', retcode: 1, data: null }, '[已入队'],
-    [{ status: 'failed', retcode: 1404, message: '不支持的api' }, '当前 OneBot 桥不支持'],
-    [{ status: 'failed', retcode: 1200, wording: '群文件已上传，发布失败' }, '群文件已上传，发布失败'],
-  ] as const)('桥回执 %j 只提交一次', async (reply, expected) => {
+    [`group:${GROUP}`, { status: 'ok', retcode: 0, data: { file_id: null } }, '[已入队 →'],
+    [`group:${GROUP}`, { status: 'async', retcode: 1, data: null }, '[已入队 →'],
+    [`group:${GROUP}`, { status: 'failed', retcode: 1404, message: '不支持的api' }, '当前 OneBot 桥不支持'],
+    [`group:${GROUP}`, { status: 'failed', retcode: 1200, wording: '群文件已上传，发布失败' }, '群文件已上传，发布失败'],
+    [`private:${FRIEND}`, { status: 'failed', retcode: 100, wording: '私聊文件已上传，发布失败' }, '私聊文件已上传，发布失败'],
+  ] as const)('%s 的桥回执 %j 只提交一次', async (to, reply, expected) => {
     mock.fileUploadReply = reply;
     host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
-    await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:archive', filename }, bareCtx);
+    await tool('qq2_draft').handler({ to, file: 'log:archive', filename }, bareCtx);
     expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain(expected);
     expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('no draft');
     expect(mock.outbox).toHaveLength(1);
     expect(host.selfEvents()).toHaveLength(0);
+  });
+
+  it.each([`group:${GROUP}`, `private:${FRIEND}`])('%s 提交前未连接，重连后可确认同一份草稿', async (to) => {
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'reconnected' } };
+    host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
+    await tool('qq2_draft').handler({ to, file: 'log:archive', filename }, bareCtx);
+    const { driver } = mod as unknown as { driver: OneBotDriver };
+    await driver.stop();
+    const confirm = tool('qq2_confirm').handler;
+    const failed = await confirm({ decision: 'send' }, bareCtx);
+    expect(failed).toContain('WS未连接');
+    expect(failed).toContain('draft kept');
+    expect(mock.outbox).toHaveLength(0);
+    await driver.start();
+    await driver.waitReady();
+    expect(await confirm({ decision: 'send' }, bareCtx)).toContain('[桥确认');
+    expect(mock.outbox).toHaveLength(1);
   });
 
   it('超时后不重发，也不会在回执里泄露 Base64 文件内容', async () => {
@@ -369,7 +390,7 @@ describe('一条草稿拆成几条发(真回路)', () => {
   it('首条就失败:抛出去让草稿留着,连着发两次不会丢内容', async () => {
     let broken = true;
     stubDriver(async (action, params) => {
-      if (broken) throw new Error('send_group_msg: WS未连接');
+      if (broken) throw new OneBotNotConnectedError('连接尚未就绪');
       return realCallApi(action, params);
     });
 
@@ -532,10 +553,11 @@ describe('三态回执与防止误重发', () => {
     await tool('qq2_draft').handler({ to: `group:${GROUP}`, text: '只说一次。' }, bareCtx);
     const sending = tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
     try {
+      const busy = await tool('qq2_draft').handler({ to: `group:${GROUP}`, text: '替换。' }, bareCtx);
+      expect(busy).toContain('[已入队]');
       for (const decision of ['send', 'cancel']) {
-        expect(String(await tool('qq2_confirm').handler({ decision }, bareCtx))).toContain('[已入队]');
+        expect(await tool('qq2_confirm').handler({ decision }, bareCtx)).toBe(busy);
       }
-      expect(String(await tool('qq2_draft').handler({ to: `group:${GROUP}`, text: '替换。' }, bareCtx))).toContain('[已入队]');
       expect(calls).toBe(1);
     } finally {
       release();
