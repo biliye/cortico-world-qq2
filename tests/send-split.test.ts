@@ -284,6 +284,26 @@ describe('普通文件草稿', () => {
     expect(mock.outbox).toHaveLength(1);
   });
 
+  it.each([
+    [`group:${GROUP}`, [], [FRIEND]],
+    [`private:${FRIEND}`, [GROUP], []],
+  ] as const)('%s 移出监听名单后作废旧文件草稿', async (to, groups, privates) => {
+    host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
+    const draft = await tool('qq2_draft').handler({ to, file: 'log:archive', filename }, bareCtx);
+    expect(draft).toContain(filename);
+
+    mod.setWatched([...groups], [...privates]);
+    const confirm = tool('qq2_confirm').handler;
+    const receipt = await confirm({ decision: 'send' }, bareCtx);
+    expect(receipt).toContain('目标已不在监听名单，文件草稿已作废');
+    expect(receipt).toContain('重新起草');
+    expect(mock.outbox).toHaveLength(0);
+
+    mod.setWatched([GROUP], [FRIEND]);
+    expect(await confirm({ decision: 'send' }, bareCtx)).toContain('no draft');
+    expect(mock.outbox).toHaveLength(0);
+  });
+
   it('超时后不重发，也不会在回执里泄露 Base64 文件内容', async () => {
     host.blobs.set('log:archive', { bytes, mime: 'application/zip' });
     await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:archive', filename }, bareCtx);

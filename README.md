@@ -34,7 +34,7 @@ QQ2 通过已配置的 NapCat 或 SnowLuma 上传文件。「桥确认」表示�
 
 源码开发时，用 `pnpm install` 安装依赖，再运行 `pnpm typecheck`、`pnpm test`、`pnpm pack`。类型检查和测试使用同一源码工作区中的 Cortico checkout。安装包包含已构建的面板，运行只依赖宿主的扩展 API 和清单所列的 npm 依赖。
 
-打包后，在干净目录解包、安装生产依赖，并用 Cortico 的 `check:extension` 检查解包产物。公开发行时，把验证通过的同一份 tarball 发到 npm。扩展市场通过清单里的 `cortico-world` 关键字收录。
+修改工具描述或环境提示词后，从 Cortico 源码目录运行 `pnpm describe:extension <扩展目录>` 重新生成 `describe.json`。打包后，在干净目录解包、安装生产依赖，并用 Cortico 的 `check:extension` 检查解包产物和自描述是否一致。公开发行时，把验证通过的同一份 tarball 发到 npm。扩展市场通过清单里的 `cortico-world` 关键字收录。
 
 ## 许可
 

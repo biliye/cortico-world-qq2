@@ -2714,12 +2714,14 @@ export class QQ2World implements World {
     host: WorldHost,
     driver: OneBotDriver,
   ): Promise<string> {
+    const dest = this.targetDesc(target);
     const allowed = this.resolveTarget(`${target.kind}:${target.id}`, undefined);
-    if ('error' in allowed) throw new Error(allowed.error);
+    if ('error' in allowed) {
+      return `[发送失败 → ${dest}] 目标已不在监听名单，文件草稿已作废。请从监听名单选择收件人，重新起草。`;
+    }
 
     const action = target.kind === 'group' ? 'upload_group_file' : 'upload_private_file';
     const recipient = target.kind === 'group' ? { group_id: target.id } : { user_id: target.id };
-    const dest = this.targetDesc(target);
     let data: { file_id?: unknown } | null;
     try {
       data = await driver.callApi(action, {
