@@ -57,6 +57,9 @@ export const RETCODE_UNSUPPORTED_ACTION = 1404;
 /** API调用默认超时 */
 export const DEFAULT_API_TIMEOUT_MS = 10000;
 
+/** 请求还没提交，WebSocket 在调用时未打开。 */
+export class OneBotNotConnectedError extends Error {}
+
 /** 协议端对一次调用回了失败响应 */
 class OneBotApiError extends Error {
   constructor(message: string, readonly retcode: number) {
@@ -171,7 +174,7 @@ export class OneBotDriver {
     const timeout = timeoutMs ?? this.opts.apiTimeoutMs ?? DEFAULT_API_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        reject(new Error(`${action}: WS未连接`));
+        reject(new OneBotNotConnectedError(`${action}: WS未连接`));
         return;
       }
       const echo = `ob-${++this.echoSeq}`;

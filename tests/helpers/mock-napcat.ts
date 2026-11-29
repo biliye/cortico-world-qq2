@@ -37,6 +37,7 @@ export class MockNapCat {
 
   /** send_group_msg调用记录(测试断言用) */
   readonly outbox: OutboxEntry[] = [];
+  fileUploadReply?: { status: string; retcode: number; data?: unknown; message?: string; wording?: string };
   readonly transcriptionRequests: Record<string, unknown>[] = [];
   transcribeVoice?: (messageId: unknown) => Promise<MockTranscription> | MockTranscription;
   /** 测试回执延迟：消息已收下，但暂不返回 echo。 */
@@ -155,6 +156,15 @@ export class MockNapCat {
         this.outbox.push({ action, params, message_id });
         if (this.holdSendReplies) this.heldSendReplies.push(() => ok({ message_id }));
         else ok({ message_id });
+        return;
+      }
+      case 'upload_group_file':
+      case 'upload_private_file': {
+        this.outbox.push({ action, params });
+        const reply = () => this.send(ws, { ...this.fileUploadReply, echo });
+        if (!this.fileUploadReply) fail(1404, '不支持的api');
+        else if (this.holdSendReplies) this.heldSendReplies.push(reply);
+        else reply();
         return;
       }
       case 'get_msg': {

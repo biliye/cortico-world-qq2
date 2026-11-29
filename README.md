@@ -22,13 +22,19 @@ QQ 语音条默认通过 OneBot 的 `fetch_ptt_text` 调用 QQ 原生转写，Na
 
 原名不符合 DevShop 的命名要求时，可在 `attachments` 的 `filename` 使用一个可用的文件名，继续传同一个句柄。例如将 `.gitignore` 导入为 `gitignore.txt`。
 
+### 发文件到 QQ
+
+在监听名单内的私聊或群聊，Coo 可以把 `log:` 或 `mem:` 附件作为普通 QQ 文件发送，也可以用 `FILE-N` 转发 QQ 来件。先用 `qq2_draft` 指定 `to` 和 `file`，核对后用 `qq2_confirm(decision="send")` 发送。使用附件句柄时，还需提供 `filename`，例如 `报告.pdf`。转发来件时默认沿用原名，原名无效时可以用 `filename` 改名。每份草稿可带一个非空文件，最大 10 MiB。附言需要单独发。
+
+QQ2 通过已配置的 NapCat 或 SnowLuma 上传文件。「桥确认」表示桥返回了文件 ID，本地历史会记录文件名。文件是否可见，以 QQ 聊天记录或群文件为准。引用回复需要另有 QQ 消息号。回执显示「已入队」或「未知」时，先核对 QQ 聊天记录或群文件再补发。
+
 消息通过已配置的 OneBot 协议端收发，已确认的消息可由宿主写入本地历史。发送结果未知时，请先去 QQ 核对。启用辅助视觉或语音合成后，相应媒体或文本会交给所配置的服务处理。
 
 ## 构建与发布
 
 源码开发时，用 `pnpm install` 安装依赖，再运行 `pnpm typecheck`、`pnpm test`、`pnpm pack`。类型检查和测试使用同一源码工作区中的 Cortico checkout。安装包包含已构建的面板，运行只依赖宿主的扩展 API 和清单所列的 npm 依赖。
 
-打包后，在干净目录解包、安装生产依赖，并用 Cortico 的 `check:extension` 检查解包产物。公开发行时，把验证通过的同一份 tarball 发到 npm。扩展市场通过清单里的 `cortico-world` 关键字收录。
+修改工具描述或环境提示词后，从 Cortico 源码目录运行 `pnpm describe:extension <扩展目录>` 重新生成 `describe.json`。打包后，在干净目录解包、安装生产依赖，并用 Cortico 的 `check:extension` 检查解包产物和自描述是否一致。公开发行时，把验证通过的同一份 tarball 发到 npm。扩展市场通过清单里的 `cortico-world` 关键字收录。
 
 ## 许可
 
