@@ -216,7 +216,9 @@ const DRAFT_DECL: Omit<ToolDef, 'handler'> = {
 const CONFIRM_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq2_confirm',
   description:
-    'Act on the last draft: decision="send" sends it, decision="cancel" discards it. Receipts distinguish queued, bridge-confirmed (not a read receipt), and unknown. Never resend queued or unknown messages; timeout does not mean failure. Only a failure known to precede sending or a definite rejection keeps the draft for retry.',
+    'Use decision="send" to submit the last draft or decision="cancel" to discard it. Receipts distinguish queued, bridge-confirmed, and unknown. '
+    + 'Check QQ before resending anything queued or unknown. A failure before submission or a definite rejection can leave the draft available for retry. '
+    + 'If a file recipient was removed from the watch list, the file draft is discarded. Stage a new draft with a watched recipient.',
   tags: ['speak'],
   parameters: {
     type: 'object',
