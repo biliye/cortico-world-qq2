@@ -447,7 +447,7 @@ describe('文件消息真的走到推送点(真回路)', () => {
     mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'forwarded' } };
     const draft = mod.tools().find((t) => t.name === 'qq2_draft')!;
     const confirm = mod.tools().find((t) => t.name === 'qq2_confirm')!;
-    expect(await draft.handler({ to: `private:${PEER}`, file: 'FILE-2' }, {} as never)).toContain('需求终版.pdf');
+    expect(await draft.handler({ to: `private:${PEER}`, file: 'FILE-2', filename: null }, {} as never)).toContain('需求终版.pdf');
     expect(await confirm.handler({ decision: 'send' }, {} as never)).toContain('[桥确认');
     expect(mock.outbox).toEqual([{
       action: 'upload_private_file',

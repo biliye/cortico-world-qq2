@@ -14,6 +14,7 @@ import { nullLogger } from 'cortico/core/util.ts';
 import { MockNapCat } from './helpers/mock-napcat.ts';
 import { QQ2World } from '../src/world.ts';
 import { SPLIT_DEFAULTS } from '../src/config.ts';
+import type { FileLibrary } from '../src/files.ts';
 
 const GROUP = 10001;
 const FRIEND = 6001;
@@ -150,8 +151,10 @@ describe('普通文件草稿', () => {
 
   it.each([
     ['NapCat', `group:${GROUP}`, 'upload_group_file', { group_id: GROUP }, 'log:archive'],
+    ['NapCat', `private:${FRIEND}`, 'upload_private_file', { user_id: FRIEND }, 'log:archive'],
+    ['SnowLuma', `group:${GROUP}`, 'upload_group_file', { group_id: GROUP }, 'mem:output/report.zip'],
     ['SnowLuma', `private:${FRIEND}`, 'upload_private_file', { user_id: FRIEND }, 'mem:output/report.zip'],
-  ] as const)('%s 的上传参数、确认与本地回录', async (_, to, action, target, handle) => {
+  ] as const)('%s %s 的上传参数、确认与本地回录', async (_, to, action, target, handle) => {
     mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'qq-file-id' } };
     host.blobs.set(handle, { bytes: Buffer.from(bytes), mime: 'application/zip' });
     const draft = await tool('qq2_draft').handler({ to, file: handle, filename }, bareCtx);
@@ -189,7 +192,7 @@ describe('普通文件草稿', () => {
     host.blobs.set(args.file, { bytes, mime: 'application/zip' });
     for (const invalid of [
       { to: 'private:1234' }, { to: undefined }, { text: '附言' }, { image: 'IMG-1' },
-      { reply_to: '123' }, { filename: '../other.zip' }, { filename: undefined },
+      { reply_to: '123' }, { filename: '../other.zip' }, { filename: undefined }, { filename: null },
       { file: 'C:\\local.zip' }, { file: 'https://example.com/file.zip' },
     ]) {
       expect(await tool('qq2_draft').handler({ ...args, ...invalid }, bareCtx)).toMatch(/\[(bad input|send failed)\]/);
@@ -199,6 +202,50 @@ describe('普通文件草稿', () => {
       expect(await tool('qq2_draft').handler(args, bareCtx)).toContain('不能超过 10 MiB');
     }
     expect(mock.outbox).toHaveLength(0);
+  });
+
+  it('10 MiB 的文件通过模拟 WebSocket 后保持全部字节', async () => {
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'large-file' } };
+    const large = Buffer.alloc(10 * 1024 * 1024, 0xa5);
+    host.blobs.set('log:large', { bytes: large, mime: 'application/zip' });
+    const draft = await tool('qq2_draft').handler({ to: `group:${GROUP}`, file: 'log:large', filename }, bareCtx);
+    expect(draft).toContain(filename);
+    expect(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx)).toContain('[桥确认');
+    expect(mock.outbox).toHaveLength(1);
+    const file = String(mock.outbox[0].params.file);
+    expect(file.startsWith('base64://')).toBe(true);
+    expect(Buffer.from(file.slice('base64://'.length), 'base64').equals(large)).toBe(true);
+  });
+
+  it('读取来件期间上一份草稿开始发送时，文件草稿给出同一条在途提示', async () => {
+    type Original = Awaited<ReturnType<FileLibrary['readOriginal']>>;
+    let finishRead!: (value: Original) => void;
+    const original = new Promise<Original>((resolve) => { finishRead = resolve; });
+    const { files } = mod as unknown as { files: FileLibrary };
+    const read = vi.spyOn(files, 'readOriginal').mockReturnValueOnce(original);
+    mock.holdSendReplies = true;
+    const to = `group:${GROUP}`;
+    const draft = tool('qq2_draft').handler;
+    const confirm = tool('qq2_confirm').handler;
+    const previous = await draft({ to, text: '上一份草稿。', file: null, filename: null }, bareCtx);
+    expect(previous).toContain('上一份草稿。');
+    const reading = draft({ to, file: 'FILE-1' }, bareCtx);
+    const sending = confirm({ decision: 'send' }, bareCtx);
+    try {
+      expect(read).toHaveBeenCalledWith('FILE-1');
+      await vi.waitFor(() => expect(mock.outbox).toHaveLength(1));
+      const busy = await draft({ to, file: 'FILE-2' }, bareCtx);
+      expect(busy).toContain('[已入队]');
+      expect(read).toHaveBeenCalledOnce();
+      finishRead({ name: filename, bytes, mime: 'application/zip' });
+      expect(await reading).toBe(busy);
+    } finally {
+      finishRead({ name: filename, bytes, mime: 'application/zip' });
+      mock.releaseSendReplies();
+    }
+    expect(await sending).toContain('[桥确认');
+    expect(await confirm({ decision: 'send' }, bareCtx)).toContain('no draft');
+    expect(mock.outbox).toHaveLength(1);
   });
 
   it.each([

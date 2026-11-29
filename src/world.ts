@@ -97,6 +97,7 @@ const MAX_FORWARD_IMAGES = 12;
 const SEND_TIMEOUT_MS = 30_000;
 const FILE_SEND_TIMEOUT_MS = 90_000;
 const MAX_OUTGOING_FILE_BYTES = 10 * 1024 * 1024;
+const DRAFT_SEND_IN_PROGRESS = '[已入队] 上一份草稿正在发送。请等待原调用返回。';
 
 type SendResult = { state: 'queued' | 'confirmed' | 'unknown' | 'failed'; receipt: string; ids: string[] };
 
@@ -2584,13 +2585,13 @@ export class QQ2World implements World {
         const host = this.host;
         const driver = this.driver;
         if (!host || !driver) return '[tool failed] QQ module not started';
-        if (this.sendingDraft) return '[已入队] 上一份草稿正在发送，尚未拿到最终回执；别重发，等待原调用返回。';
+        if (this.sendingDraft) return DRAFT_SEND_IN_PROGRESS;
         const rawText = typeof args.text === 'string' ? args.text : '';
         const imageArg =
           typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
         const fileArg = typeof args.file === 'string' ? args.file.trim() : '';
-        if (args.file !== undefined && !fileArg) return '[bad input] file must be a FILE-N, log: or mem: reference';
-        if (!fileArg && args.filename !== undefined) return '[bad input] filename requires file';
+        if (args.file != null && !fileArg) return '[bad input] file must be a FILE-N, log: or mem: reference';
+        if (!fileArg && args.filename != null) return '[bad input] filename requires file';
         if (!rawText.trim() && !imageArg && !fileArg) return '[bad input] provide text, image or file';
         // 纯空白正文视为不带字(避免只发图时混进一个空白 text 段)
         const text = rawText.trim() ? rawText : '';
@@ -2624,11 +2625,13 @@ export class QQ2World implements World {
         let previewLine = '';
         let file: PendingDraft['file'];
         if (fileArg) {
-          const staged = await this.stageFile(fileArg, args.filename, host);
-          if ('error' in staged) return staged.error;
-          file = staged;
+          const original = await this.readDraftFile(fileArg, args.filename, host);
+          // 读取期间可能确认了上一份草稿，复检通过后才复制字节。
+          if (this.sendingDraft) return DRAFT_SEND_IN_PROGRESS;
+          if ('error' in original) return original.error;
+          // mem: 可以改写。确认时上传起草时核对过的这份字节。
+          file = { name: original.name, bytes: Buffer.from(original.bytes) };
           previewLine = `File: ${file.name} (${formatBytes(file.bytes.byteLength)})`;
-          if (this.sendingDraft) return '[已入队] 上一份草稿正在发送，等待原调用返回后再起草。';
         }
         if (imageArg) {
           const imgId = parseImageId(imageArg);
@@ -2677,11 +2680,11 @@ export class QQ2World implements World {
     };
   }
 
-  private async stageFile(
+  private async readDraftFile(
     ref: string,
     filename: unknown,
     host: WorldHost,
-  ): Promise<NonNullable<PendingDraft['file']> | { error: string }> {
+  ): Promise<{ name: string; bytes: Uint8Array } | { error: string }> {
     const fileId = /^FILE-\d+$/i.test(ref) ? ref.toUpperCase() : undefined;
     if (!fileId && !/^(?:log|mem):.+$/.test(ref)) {
       return { error: '[bad input] file must be a FILE-N, log: or mem: reference' };
@@ -2695,7 +2698,7 @@ export class QQ2World implements World {
       return { error: `[send failed] 无法读取文件: ${e instanceof Error ? e.message : String(e)}` };
     }
     if (!original) return { error: '[send failed] 文件原件不可用，请检查附件句柄或 QQ2 文件缓存。' };
-    const displayName = filename === undefined ? original.name : name;
+    const displayName = filename == null ? original.name : name;
     // 两个桥接端都接收显示名。只传一个文件名，避免被平台解释为路径。
     if (!displayName || /[<>:"/\\|?*\x00-\x1f\x7f]/.test(displayName) || /[. ]$/.test(displayName)
       || Buffer.byteLength(displayName, 'utf8') > 255) {
@@ -2704,8 +2707,7 @@ export class QQ2World implements World {
     if (!original.bytes.byteLength || original.bytes.byteLength > MAX_OUTGOING_FILE_BYTES) {
       return { error: '[send failed] 文件必须非空，且不能超过 10 MiB。' };
     }
-    // mem: 可以改写。确认时上传起草时核对过的这份字节。
-    return { name: displayName, bytes: Buffer.from(original.bytes) };
+    return { name: displayName, bytes: original.bytes };
   }
 
   private async sendFileToTarget(
