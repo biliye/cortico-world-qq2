@@ -986,8 +986,11 @@ export class QQ2World implements World {
       ? '自动拆句已关闭，草稿会整段发出。'
       : delimiter === undefined
         ? '草稿会在换行和句末标点处自动拆分。自然地写出完整草稿即可。'
-        : '用' + (delimiter === '\n' ? '真正的换行' : '分隔符 ' + JSON.stringify(delimiter))
-          + '划分 QQ 消息。其余标点保留在原段。';
+        : delimiter === '\n'
+          ? '用真正的换行划分 QQ 消息。其余标点保留在原段。'
+          : '用分隔符 ' + JSON.stringify(delimiter) + ' 划分 QQ 消息。其余标点保留在原段。'
+            + '在链接后换条时，在链接与分隔符之间加一个空格，例如 '
+            + JSON.stringify('https://example.com/docs ' + delimiter + '再聊') + '。';
     const vars = { 'qq.mode': mode, 'qq.digest': String(minutes), 'qq.split': split };
     if (!idn && this.cachedDynamicContext !== undefined) {
       return {

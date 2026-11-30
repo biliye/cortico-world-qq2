@@ -115,6 +115,21 @@ describe('按分隔符拆分', () => {
       .toEqual(['一。二！', '三？四。']);
   });
 
+  it.each([
+    'https://example.com/wiki/Guide_(topic)/news',
+    'https://example.com/wiki/part)/news',
+    'https://[2001:db8::1]/news',
+  ])('保留网址 %s 里的 /n，只在链接外拆分', (url) => {
+    expect(splitForSending('看 ' + url + ' /n再聊', { ...opts, delimiter: '/n' }))
+      .toEqual(['看 ' + url, '再聊']);
+  });
+
+  it('Markdown 链接的外层括号仍是网址的边界', () => {
+    const link = '[指南](https://example.com/wiki/Guide_(topic)/news)';
+    expect(splitForSending(link + '/n再聊', { ...opts, delimiter: '/n' }))
+      .toEqual([link, '再聊']);
+  });
+
   it('只剩空段时不生成消息，超出上限的段用换行合并', () => {
     expect(splitForSending(' /n /n ', { ...opts, delimiter: '/n' })).toEqual([]);
     expect(splitForSending('一/n二/n三', { maxChunks: 2, delimiter: '/n' })).toEqual(['一', '二\n三']);

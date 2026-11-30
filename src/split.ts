@@ -38,7 +38,8 @@ function endsSentenceHere(chars: readonly string[], i: number): boolean {
  */
 const CLOSERS = new Set(['”', '’', '」', '』', '》', '〉', '）', ')', '】', '"', "'"]);
 
-const PROTECTED_SPANS = /\[(?:表情|CQ:)[^[\]\r\n]*\]|(?:https?:\/\/|www\.)[^\s<>"'()[\]，。！？；：、【】]+/giu;
+const PROTECTED_START = /\[(?:表情|CQ:)[^[\]\r\n]*\]|https?:\/\/|www\./giu;
+const URL_BOUNDARY = /[\s<>"'，。！？；：、【】]/u;
 
 export interface SplitOptions {
   /**
@@ -62,20 +63,45 @@ export function splitForSending(text: string, opts: SplitOptions): string[] {
   return [...chunks.slice(0, max - 1), chunks.slice(max - 1).join('\n')];
 }
 
+function* protectedSpans(src: string): Generator<{ start: number; end: number }> {
+  const pattern = new RegExp(PROTECTED_START);
+  for (let match = pattern.exec(src); match; match = pattern.exec(src)) {
+    const start = match.index;
+    let end = pattern.lastIndex;
+    if (!match[0].startsWith('[')) {
+      // URL 可含路径括号和 IPv6 方括号。仅紧贴 URL 左侧的成对外层括号界定链接范围。
+      const opener = src[start - 1];
+      const closer = opener === '(' ? ')' : opener === '[' ? ']' : undefined;
+      let depth = 1;
+      for (; end < src.length; end += 1) {
+        const ch = src[end]!;
+        if (URL_BOUNDARY.test(ch)) break;
+        if (closer) {
+          if (ch === opener) depth += 1;
+          else if (ch === closer && --depth === 0) break;
+        }
+      }
+      if (end === pattern.lastIndex) continue;
+      pattern.lastIndex = end;
+    }
+    yield { start, end };
+  }
+}
+
 function splitOnDelimiter(src: string, delimiter: string): string[] {
-  const spans = src.matchAll(PROTECTED_SPANS);
+  const spans = protectedSpans(src);
   let protectedSpan = spans.next().value;
   const chunks: string[] = [];
   let start = 0;
   let index = src.indexOf(delimiter);
   while (index !== -1) {
     const end = index + delimiter.length;
-    while (protectedSpan && protectedSpan.index + protectedSpan[0].length <= index) {
+    while (protectedSpan && protectedSpan.end <= index) {
       protectedSpan = spans.next().value;
     }
     // 分隔符的任何部分碰到受保护的内容，都保留原文。
-    if (protectedSpan && protectedSpan.index < end) {
-      index = src.indexOf(delimiter, protectedSpan.index + protectedSpan[0].length);
+    if (protectedSpan && protectedSpan.start < end) {
+      index = src.indexOf(delimiter, protectedSpan.end);
       continue;
     }
     chunks.push(src.slice(start, index).trim());

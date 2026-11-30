@@ -344,7 +344,12 @@ describe('一条草稿拆成几条发(真回路)', () => {
     splitConfig.mode = '按分隔符';
     splitConfig.delimiter = delimiter;
     const expectedHint = delimiter === '\\n' ? '真正的换行' : (delimiter ?? '/n');
-    expect(mod.envPromptVars()['qq.split']).toContain(expectedHint);
+    const hint = mod.envPromptVars()['qq.split'];
+    expect(hint).toContain(expectedHint);
+    if (delimiter !== '\\n') {
+      expect(hint).toContain('在链接与分隔符之间加一个空格');
+      expect(hint).toContain('https://example.com/docs ' + expectedHint + '再聊');
+    }
 
     await tool('qq2_draft').handler({ to, text }, bareCtx);
     const receipt = String(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx));
