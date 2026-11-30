@@ -40,8 +40,14 @@ const CLOSERS = new Set(['”', '’', '」', '』', '》', '〉', '）', ')', '
 
 const QQ_MARKER = /\[(?:表情|CQ:)[^[\]\r\n]*\]/iyu;
 const PROTECTED_START = new RegExp(QQ_MARKER.source + '|https?://|www\\.', 'giu');
-const URL_BOUNDARY = /[\s<>"]/u;
-const SENTENCE_END_PUNCTUATION = /[。！？…]/u;
+const URL_TOKEN_END = /[\s<>"]/u;
+const URL_WRAPPERS = new Map([
+  ['<', '>'], ['"', '"'], ['(', ')'], ['[', ']'],
+  ['（', '）'], ['【', '】'], ['《', '》'], ['〈', '〉'], ['「', '」'], ['『', '』'], ['“', '”'], ['‘', '’'],
+]);
+const PROSE_PUNCTUATION = /[，。！？；：、…]/u;
+const URL_COMPONENT_BOUNDARY = /[/?#&=%]/u;
+const ASCII_URL_CONTINUATION = /[a-z0-9._~%/?#=&+-]/iu;
 
 export interface SplitOptions {
   /**
@@ -65,38 +71,62 @@ export function splitForSending(text: string, opts: SplitOptions): string[] {
   return [...chunks.slice(0, max - 1), chunks.slice(max - 1).join('\n')];
 }
 
+function findUrlEnd(src: string, start: number, end: number, delimiter: string): number {
+  const marker = new RegExp(QQ_MARKER);
+  const opener = src[start - 1];
+  const closer = URL_WRAPPERS.get(opener ?? '');
+  let depth = 1;
+  let possibleProseStart: number | undefined;
+  let proseEnd: number | undefined;
+  let quoteEnd: number | undefined;
+  for (; end < src.length; end += 1) {
+    const ch = src[end]!;
+    if (ch === closer && --depth === 0) return end;
+    if (URL_TOKEN_END.test(ch)) break;
+    if (closer && ch !== closer && ch === opener) depth += 1;
+    if (ch === '[') {
+      marker.lastIndex = end;
+      if (marker.test(src)) {
+        // 若标记本身是下一段的开头，保留对紧接标记的旧拆法。
+        if (proseEnd !== undefined && src.startsWith(delimiter, end - delimiter.length)) break;
+        return end;
+      }
+    }
+    if (ch === "'" && opener === "'") {
+      const next = src[end + 1];
+      if (next === undefined || URL_TOKEN_END.test(next) || next === ')' || next === ']') return end;
+      if (src.startsWith(delimiter, end + 1)) quoteEnd ??= end;
+    }
+
+    // 无明确边界时，兼容「链接，正文/n下条」。
+    // 路径和参数的符号会重置推断，/news 也不能因匹配 /n 而被截成 ews。
+    if (proseEnd === undefined && possibleProseStart !== undefined && src.startsWith(delimiter, end)) {
+      const next = src[end + delimiter.length];
+      if (next !== undefined && !ASCII_URL_CONTINUATION.test(next)) proseEnd = possibleProseStart;
+    }
+    if (URL_COMPONENT_BOUNDARY.test(ch)) possibleProseStart = undefined;
+    else if (PROSE_PUNCTUATION.test(ch)) possibleProseStart ??= end;
+  }
+
+  // 裸链接后的空白和分隔符是显式边界，优先保留前面的整个 URL。
+  if (proseEnd !== undefined || quoteEnd !== undefined) {
+    let boundary = end;
+    while (/\s/u.test(src[boundary] ?? '')) {
+      if (src.startsWith(delimiter, boundary)) return end;
+      boundary += 1;
+    }
+    if (boundary > end && src.startsWith(delimiter, boundary)) return end;
+  }
+  return quoteEnd ?? proseEnd ?? end;
+}
+
 function* protectedSpans(src: string, delimiter: string): Generator<{ start: number; end: number }> {
   const pattern = new RegExp(PROTECTED_START);
-  const marker = new RegExp(QQ_MARKER);
   for (let match = pattern.exec(src); match; match = pattern.exec(src)) {
     const start = match.index;
     let end = pattern.lastIndex;
     if (!match[0].startsWith('[')) {
-      // URL 可含路径括号和 IPv6 方括号。仅紧贴 URL 左侧的成对外层括号界定链接范围。
-      const opener = src[start - 1];
-      const closer = opener === '(' ? ')' : opener === '[' ? ']' : undefined;
-      let depth = 1;
-      for (; end < src.length; end += 1) {
-        const ch = src[end]!;
-        if (URL_BOUNDARY.test(ch)) break;
-        // 全角标点可出现在路径里。只有句末标点紧接分隔符时，才视为句子结束。
-        if (SENTENCE_END_PUNCTUATION.test(ch) && src.startsWith(delimiter, end + 1)) break;
-        if (ch === '[') {
-          marker.lastIndex = end;
-          if (marker.test(src)) break;
-        }
-        // 撇号是合法 URL 字符。单引号包裹的链接只在收尾位置结束。
-        if (ch === "'" && opener === "'") {
-          const next = src[end + 1];
-          if (next === undefined || URL_BOUNDARY.test(next) || SENTENCE_END_PUNCTUATION.test(next)
-            || next === ')' || next === ']'
-            || src.startsWith(delimiter, end + 1)) break;
-        }
-        if (closer) {
-          if (ch === opener) depth += 1;
-          else if (ch === closer && --depth === 0) break;
-        }
-      }
+      end = findUrlEnd(src, start, end, delimiter);
       if (end === pattern.lastIndex) continue;
       pattern.lastIndex = end;
     }

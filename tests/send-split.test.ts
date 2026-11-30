@@ -347,8 +347,9 @@ describe('一条草稿拆成几条发(真回路)', () => {
     const hint = mod.envPromptVars()['qq.split'];
     expect(hint).toContain(expectedHint);
     if (delimiter !== '\\n') {
-      expect(hint).toContain('在链接与分隔符之间加一个空格');
+      expect(hint).toContain('裸链接后留一个空格，再写正文或分隔符');
       expect(hint).toContain('https://example.com/docs ' + expectedHint + '再聊');
+      expect(hint).toContain('https://example.com/docs 先看说明' + expectedHint + '再聊');
     }
 
     await tool('qq2_draft').handler({ to, text }, bareCtx);
@@ -372,11 +373,14 @@ describe('一条草稿拆成几条发(真回路)', () => {
     { label: '紧贴网址的表情', first: '看 https://example.com[表情:微笑]', gap: '' },
     { label: '中文网址路径的全角冒号', first: '看 https://example.com/wiki/问答：指南/news', gap: ' ' },
     { label: '网址后的句号', first: '看 https://example.com/wiki/指南。', gap: '' },
-  ])('默认分隔符保留$label', async ({ first, gap }) => {
+    { label: '网址后直接接中文正文', first: '资料在 https://example.com/docs，先看说明', gap: '', next: '明天再核对' },
+    { label: '网址路径的句号与 /news', first: '看 https://example.com/wiki/指南。/news', gap: ' ' },
+    { label: '网址后留空格再接正文', first: '资料在 https://example.com/docs 先看说明', gap: '' },
+  ])('默认分隔符保留$label', async ({ first, gap, next = '再聊' }) => {
     splitConfig.mode = '按分隔符';
-    await tool('qq2_draft').handler({ to: 'group:' + GROUP, text: first + gap + '/n再聊' }, bareCtx);
+    await tool('qq2_draft').handler({ to: 'group:' + GROUP, text: first + gap + '/n' + next }, bareCtx);
     const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
-    expect(mock.outbox.map(textOf)).toEqual([first, '再聊']);
+    expect(mock.outbox.map(textOf)).toEqual([first, next]);
     expect(receipt).toContain('拆 2 条');
   });
 

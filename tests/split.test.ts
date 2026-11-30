@@ -126,6 +126,44 @@ describe('按分隔符拆分', () => {
       .toEqual(['看 ' + url, '再聊']);
   });
 
+  it.each([
+    'https://example.com/wiki/指南。/news',
+    'https://example.com/wiki/指南。/n章节',
+    'https://example.com/wiki/指南，甲乙/n章节',
+    'https://example.com/wiki/指南。/n章节?topic=甲，乙&next=/news#note',
+    'www.example.com/wiki/指南。/news',
+  ])('空白分隔符优先，完整保留 %s', (url) => {
+    expect(splitForSending(url + '\t /n后文/n第三条', { ...opts, delimiter: '/n' }))
+      .toEqual([url, '后文', '第三条']);
+  });
+
+  it('没有显式分隔时保留看起来仍是网址路径的 /news', () => {
+    const url = 'https://example.com/wiki/指南。/news';
+    expect(splitForSending(url, { ...opts, delimiter: '/n' })).toEqual([url]);
+  });
+
+  it.each([
+    ['<', '>'],
+    ['[指南](', ')'],
+    ['"', '"'],
+    ["'", "'"],
+    ['《', '》'],
+    ['「', '」'],
+    ['（', '）'],
+  ])('优先用 %s 和 %s 确定明确包裹的网址范围', (open, close) => {
+    const link = open + 'https://example.com/wiki/指南。/n章节' + close;
+    expect(splitForSending(link + '/n后文', { ...opts, delimiter: '/n' }))
+      .toEqual([link, '后文']);
+  });
+
+  it('自定义分隔符也优先使用明确的链接边界', () => {
+    const url = 'https://example.com/wiki/指南。|||章节';
+    expect(splitForSending(url + ' |||后文', { ...opts, delimiter: '|||' }))
+      .toEqual([url, '后文']);
+    expect(splitForSending('https://example.com/docs，先看说明|||后文', { ...opts, delimiter: '|||' }))
+      .toEqual(['https://example.com/docs，先看说明', '后文']);
+  });
+
   it('Markdown 链接的外层括号仍是网址的边界', () => {
     const link = '[指南](https://example.com/wiki/Guide_(topic)/news)';
     expect(splitForSending(link + '/n再聊', { ...opts, delimiter: '/n' }))
@@ -140,6 +178,17 @@ describe('按分隔符拆分', () => {
   it.each(['[表情包:/n.png]', '[CQ:image,file=/n.png]'])('保护紧贴网址的标记 %s', (marker) => {
     const first = 'https://example.com' + marker;
     expect(splitForSending(first + '/n再聊', { ...opts, delimiter: '/n' })).toEqual([first, '再聊']);
+  });
+
+  it('紧贴网址的表情标记也给出明确的链接边界', () => {
+    const first = 'https://example.com/wiki/指南。/n章节[表情:微笑]';
+    expect(splitForSending(first + '/n后文', { ...opts, delimiter: '/n' })).toEqual([first, '后文']);
+  });
+
+  it('空格能消除 ASCII 后文和网址路径之间的歧义', () => {
+    const url = 'https://example.com/wiki/指南。/news';
+    expect(splitForSending(url + ' /nSee you/nBye', { ...opts, delimiter: '/n' }))
+      .toEqual([url, 'See you', 'Bye']);
   });
 
   it('只剩空段时不生成消息，超出上限的段用换行合并', () => {

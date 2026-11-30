@@ -989,7 +989,8 @@ export class QQ2World implements World {
         : delimiter === '\n'
           ? '用真正的换行划分 QQ 消息。其余标点保留在原段。'
           : '用分隔符 ' + JSON.stringify(delimiter) + ' 划分 QQ 消息。其余标点保留在原段。'
-            + '在链接后换条时，在链接与分隔符之间加一个空格，例如 '
+            + '裸链接后留一个空格，再写正文或分隔符。例如 '
+            + JSON.stringify('https://example.com/docs 先看说明' + delimiter + '再聊') + '，或 '
             + JSON.stringify('https://example.com/docs ' + delimiter + '再聊') + '。';
     const vars = { 'qq.mode': mode, 'qq.digest': String(minutes), 'qq.split': split };
     if (!idn && this.cachedDynamicContext !== undefined) {
