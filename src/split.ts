@@ -38,8 +38,9 @@ function endsSentenceHere(chars: readonly string[], i: number): boolean {
  */
 const CLOSERS = new Set(['”', '’', '」', '』', '》', '〉', '）', ')', '】', '"', "'"]);
 
-const PROTECTED_START = /\[(?:表情|CQ:)[^[\]\r\n]*\]|https?:\/\/|www\./giu;
-const URL_BOUNDARY = /[\s<>"'，。！？；：、【】]/u;
+const QQ_MARKER = /\[(?:表情|CQ:)[^[\]\r\n]*\]/iyu;
+const PROTECTED_START = new RegExp(QQ_MARKER.source + '|https?://|www\\.', 'giu');
+const URL_BOUNDARY = /[\s<>"，。！？；：、【】]/u;
 
 export interface SplitOptions {
   /**
@@ -63,8 +64,9 @@ export function splitForSending(text: string, opts: SplitOptions): string[] {
   return [...chunks.slice(0, max - 1), chunks.slice(max - 1).join('\n')];
 }
 
-function* protectedSpans(src: string): Generator<{ start: number; end: number }> {
+function* protectedSpans(src: string, delimiter: string): Generator<{ start: number; end: number }> {
   const pattern = new RegExp(PROTECTED_START);
+  const marker = new RegExp(QQ_MARKER);
   for (let match = pattern.exec(src); match; match = pattern.exec(src)) {
     const start = match.index;
     let end = pattern.lastIndex;
@@ -76,6 +78,16 @@ function* protectedSpans(src: string): Generator<{ start: number; end: number }>
       for (; end < src.length; end += 1) {
         const ch = src[end]!;
         if (URL_BOUNDARY.test(ch)) break;
+        if (ch === '[') {
+          marker.lastIndex = end;
+          if (marker.test(src)) break;
+        }
+        // 撇号是合法 URL 字符。单引号包裹的链接只在收尾位置结束。
+        if (ch === "'" && opener === "'") {
+          const next = src[end + 1];
+          if (next === undefined || URL_BOUNDARY.test(next) || next === ')' || next === ']'
+            || src.startsWith(delimiter, end + 1)) break;
+        }
         if (closer) {
           if (ch === opener) depth += 1;
           else if (ch === closer && --depth === 0) break;
@@ -89,7 +101,7 @@ function* protectedSpans(src: string): Generator<{ start: number; end: number }>
 }
 
 function splitOnDelimiter(src: string, delimiter: string): string[] {
-  const spans = protectedSpans(src);
+  const spans = protectedSpans(src, delimiter);
   let protectedSpan = spans.next().value;
   const chunks: string[] = [];
   let start = 0;

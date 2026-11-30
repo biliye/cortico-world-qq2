@@ -367,6 +367,17 @@ describe('一条草稿拆成几条发(真回路)', () => {
     expect(mock.outbox.map(textOf)).toEqual([text]);
   });
 
+  it.each([
+    { label: '路径内的撇号', first: "看 https://example.com/wiki/O'Reilly/news", gap: ' ' },
+    { label: '紧贴网址的表情', first: '看 https://example.com[表情:微笑]', gap: '' },
+  ])('默认分隔符保留$label', async ({ first, gap }) => {
+    splitConfig.mode = '按分隔符';
+    await tool('qq2_draft').handler({ to: 'group:' + GROUP, text: first + gap + '/n再聊' }, bareCtx);
+    const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    expect(mock.outbox.map(textOf)).toEqual([first, '再聊']);
+    expect(receipt).toContain('拆 2 条');
+  });
+
   it('只有分隔符的草稿不向桥提交空消息', async () => {
     splitConfig.mode = '按分隔符';
     await tool('qq2_draft').handler({ to: 'private:' + FRIEND, text: '/n /n' }, bareCtx);

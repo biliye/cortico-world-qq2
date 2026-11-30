@@ -130,6 +130,16 @@ describe('按分隔符拆分', () => {
       .toEqual([link, '再聊']);
   });
 
+  it('区分网址路径内的撇号和外层单引号', () => {
+    const link = "'https://example.com/wiki/O'Reilly/news'";
+    expect(splitForSending(link + '/n再聊', { ...opts, delimiter: '/n' })).toEqual([link, '再聊']);
+  });
+
+  it.each(['[表情包:/n.png]', '[CQ:image,file=/n.png]'])('保护紧贴网址的标记 %s', (marker) => {
+    const first = 'https://example.com' + marker;
+    expect(splitForSending(first + '/n再聊', { ...opts, delimiter: '/n' })).toEqual([first, '再聊']);
+  });
+
   it('只剩空段时不生成消息，超出上限的段用换行合并', () => {
     expect(splitForSending(' /n /n ', { ...opts, delimiter: '/n' })).toEqual([]);
     expect(splitForSending('一/n二/n三', { maxChunks: 2, delimiter: '/n' })).toEqual(['一', '二\n三']);
