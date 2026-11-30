@@ -991,7 +991,9 @@ export class QQ2World implements World {
           : '用分隔符 ' + JSON.stringify(delimiter) + ' 划分 QQ 消息。其余标点保留在原段。'
             + '裸链接后留一个空格，再写正文或分隔符。例如 '
             + JSON.stringify('https://example.com/docs 先看说明' + delimiter + '再聊') + '，或 '
-            + JSON.stringify('https://example.com/docs ' + delimiter + '再聊') + '。';
+            + JSON.stringify('https://example.com/docs ' + delimiter + '再聊') + '。'
+            + '链接紧贴正文或分隔符时，用尖括号包住网址。例如 '
+            + JSON.stringify('<https://example.com/docs>先看说明' + delimiter + '再聊') + '。';
     const vars = { 'qq.mode': mode, 'qq.digest': String(minutes), 'qq.split': split };
     if (!idn && this.cachedDynamicContext !== undefined) {
       return {

@@ -142,6 +142,30 @@ describe('按分隔符拆分', () => {
     expect(splitForSending(url, { ...opts, delimiter: '/n' })).toEqual([url]);
   });
 
+  it.each([' ', '\t', '\r\n', '　'])('裸链接后有空白 %j 时正文可以直接继续', (space) => {
+    const url = 'https://example.com/wiki/指南。/n章节';
+    const draft = url + space + '先看说明';
+    expect(splitForSending(draft, { ...opts, delimiter: '/n' })).toEqual([draft]);
+    expect(splitForSending(draft + '/n再聊/n下次见', { ...opts, delimiter: '/n' }))
+      .toEqual([draft, '再聊', '下次见']);
+  });
+
+  it('自定义分隔符也用空白确定裸链接的末尾', () => {
+    const draft = 'www.example.com/wiki/指南。|||章节 See the guide';
+    expect(splitForSending(draft + '|||Bye', { ...opts, delimiter: '|||' })).toEqual([draft, 'Bye']);
+  });
+
+  it('包裹符优先于链接和后文之间的空白', () => {
+    const link = "'https://example.com/wiki/O'Reilly。/n章节'";
+    expect(splitForSending(link + '/n再聊 明天见', { ...opts, delimiter: '/n' }))
+      .toEqual([link, '再聊 明天见']);
+    expect(splitForSending(link + '先看说明/n再聊 明天见', { ...opts, delimiter: '/n' }))
+      .toEqual([link + '先看说明', '再聊 明天见']);
+    const withApostrophe = "'https://example.com/wiki/O'中文。/n章节'";
+    expect(splitForSending(withApostrophe + '/n再聊 明天见', { ...opts, delimiter: '/n' }))
+      .toEqual([withApostrophe, '再聊 明天见']);
+  });
+
   it.each([
     ['<', '>'],
     ['[指南](', ')'],

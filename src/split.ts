@@ -78,11 +78,13 @@ function findUrlEnd(src: string, start: number, end: number, delimiter: string):
   let depth = 1;
   let possibleProseStart: number | undefined;
   let proseEnd: number | undefined;
-  let quoteEnd: number | undefined;
+  let quoteBeforeDelimiter: number | undefined;
+  let quoteBeforeProse: number | undefined;
   for (; end < src.length; end += 1) {
     const ch = src[end]!;
     if (ch === closer && --depth === 0) return end;
-    if (URL_TOKEN_END.test(ch)) break;
+    // 首个空白界定裸链接的末尾，后面既可以是正文，也可以是分隔符。
+    if (URL_TOKEN_END.test(ch)) return quoteBeforeDelimiter ?? quoteBeforeProse ?? end;
     if (closer && ch !== closer && ch === opener) depth += 1;
     if (ch === '[') {
       marker.lastIndex = end;
@@ -95,7 +97,9 @@ function findUrlEnd(src: string, start: number, end: number, delimiter: string):
     if (ch === "'" && opener === "'") {
       const next = src[end + 1];
       if (next === undefined || URL_TOKEN_END.test(next) || next === ')' || next === ']') return end;
-      if (src.startsWith(delimiter, end + 1)) quoteEnd ??= end;
+      // 先记下可能的后文，后续明确的闭引号或分隔符优先于路径中的撇号。
+      if (src.startsWith(delimiter, end + 1)) quoteBeforeDelimiter ??= end;
+      else if (/\p{Script=Han}/u.test(next)) quoteBeforeProse = end;
     }
 
     // 无明确边界时，兼容「链接，正文/n下条」。
@@ -108,16 +112,7 @@ function findUrlEnd(src: string, start: number, end: number, delimiter: string):
     else if (PROSE_PUNCTUATION.test(ch)) possibleProseStart ??= end;
   }
 
-  // 裸链接后的空白和分隔符是显式边界，优先保留前面的整个 URL。
-  if (proseEnd !== undefined || quoteEnd !== undefined) {
-    let boundary = end;
-    while (/\s/u.test(src[boundary] ?? '')) {
-      if (src.startsWith(delimiter, boundary)) return end;
-      boundary += 1;
-    }
-    if (boundary > end && src.startsWith(delimiter, boundary)) return end;
-  }
-  return quoteEnd ?? proseEnd ?? end;
+  return quoteBeforeDelimiter ?? quoteBeforeProse ?? proseEnd ?? end;
 }
 
 function* protectedSpans(src: string, delimiter: string): Generator<{ start: number; end: number }> {
