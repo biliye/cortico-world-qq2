@@ -44,17 +44,33 @@ export const IMAGES_DEFAULTS: QQImagesConfig = {
  */
 export interface QQSendSplitConfig {
   enabled: boolean;
+  /** 旧配置没有此项时沿用按句子拆分。 */
+  mode?: '按句子' | '按分隔符';
+  /** 按分隔符时使用的字面字符串；填写 \n 表示真正的换行。 */
+  delimiter?: string;
   /** 一条草稿最多拆几条;超出的并成最后一条(防刷屏) */
   maxChunks: number;
   /** 逐条之间的间隔;0 = 不等(不作推荐,连着发离风控更近) */
   intervalMs: number;
 }
 
+const DEFAULT_SEND_DELIMITER = '/n';
+
 export const SPLIT_DEFAULTS: QQSendSplitConfig = {
   enabled: true,
+  mode: '按句子',
+  delimiter: DEFAULT_SEND_DELIMITER,
   maxChunks: 6,
   intervalMs: 600,
 };
+
+export function sendSplitDelimiter(config?: QQSendSplitConfig): string | undefined {
+  if (config?.enabled === false || config?.mode !== '按分隔符') return undefined;
+  if (config.delimiter === '\n' || config.delimiter === '\\n') return '\n';
+  return typeof config.delimiter === 'string' && config.delimiter.trim()
+    ? config.delimiter
+    : DEFAULT_SEND_DELIMITER;
+}
 
 /**
  * 压缩挡(digest)的旋钮。只有一项:**一个窗口多长**。
@@ -437,14 +453,26 @@ export const QQ_SEND_CONFIG_GROUP: ConfigGroup = {
   schema: {
     type: 'object',
     title: 'QQ · 发送',
-    description: '草稿怎么落到 QQ 上:按句子拆成几条分批发。',
+    description: '控制一条草稿在 QQ 上分成几条消息。',
     properties: {
       'worlds.qq2.split.enabled': {
         type: 'boolean',
         title: '自动拆句',
         'x-hot': true,
-        description: '把她一条草稿按句子(换行、。！？!?…)拆成几条 QQ 消息分批发出,中间留间隔。'
-          + '单句草稿拆出来仍是一条。关掉则整段一次发出。她不必自己拆,也不用记这条规矩。',
+        description: '按选定的拆句方式分批发送。关掉后整段一次发出。',
+      },
+      'worlds.qq2.split.mode': {
+        type: 'string',
+        title: '拆句方式',
+        enum: ['按句子', '按分隔符'],
+        'x-hot': true,
+        description: '按句子会在换行和句末标点处拆分。按分隔符只在指定字符串处拆分。',
+      },
+      'worlds.qq2.split.delimiter': {
+        type: 'string',
+        title: '分隔符',
+        'x-hot': true,
+        description: '选择按分隔符时生效。留空用 /n，也可以填 ||| 等字符串。填 \\n 表示真正的换行。',
       },
       'worlds.qq2.split.maxChunks': {
         type: 'integer',

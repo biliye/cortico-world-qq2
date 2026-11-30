@@ -89,3 +89,34 @@ describe('splitForSending', () => {
     expect(splitForSending('一。二。', { maxChunks: 1 })).toEqual(['一。\n二。']);
   });
 });
+
+describe('按分隔符拆分', () => {
+  it('只按 /n 拆，保留段内标点和真正的换行', () => {
+    expect(splitForSending('收到！我去看看。\r\n现在出门。/n晚点回你。', { ...opts, delimiter: '/n' }))
+      .toEqual(['收到！我去看看。\r\n现在出门。', '晚点回你。']);
+  });
+
+  it('自定义字符串按字面匹配，忽略连续、开头和结尾的空段', () => {
+    expect(splitForSending('||| 一 ||| ||| 二 |||', { ...opts, delimiter: '|||' })).toEqual(['一', '二']);
+    expect(splitForSending('一Aa二AA三', { ...opts, delimiter: 'Aa' })).toEqual(['一', '二AA三']);
+  });
+
+  it('保护链接和表情标记，链接以空白或中文句读结束后仍可拆分', () => {
+    const url = 'https://example.com/news?q=/n';
+    const face = '[表情包:/n.png]';
+    expect(splitForSending('见 ' + url + '。/n' + face + '/n下次聊', { ...opts, delimiter: '/n' }))
+      .toEqual(['见 ' + url + '。', face, '下次聊']);
+    expect(splitForSending(url + ' /n下次聊', { ...opts, delimiter: '/n' }))
+      .toEqual([url, '下次聊']);
+  });
+
+  it('用真实换行作分隔符时兼容 CRLF，保留段内句末标点', () => {
+    expect(splitForSending('一。二！\r\n\r\n三？四。', { ...opts, delimiter: '\n' }))
+      .toEqual(['一。二！', '三？四。']);
+  });
+
+  it('只剩空段时不生成消息，超出上限的段用换行合并', () => {
+    expect(splitForSending(' /n /n ', { ...opts, delimiter: '/n' })).toEqual([]);
+    expect(splitForSending('一/n二/n三', { maxChunks: 2, delimiter: '/n' })).toEqual(['一', '二\n三']);
+  });
+});

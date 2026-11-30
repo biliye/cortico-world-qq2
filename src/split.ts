@@ -6,7 +6,7 @@
  * (2026-09-28 那轮已有先例:交接后她把回复发去了控制台)。所以改成机械执行:
  * 拆句不再依赖她记得住,也不依赖她在草稿里自己做格式。
  *
- * 断开处只有两类,宁可少拆也不拆错:
+ * 默认模式在两类位置断开:
  * - 换行(含空行)—— 她分段的地方本来就想断开;
  * - 句末标点 `。！？!?…` —— 一句一个气泡。
  *
@@ -38,20 +38,55 @@ function endsSentenceHere(chars: readonly string[], i: number): boolean {
  */
 const CLOSERS = new Set(['”', '’', '」', '』', '》', '〉', '）', ')', '】', '"', "'"]);
 
+const PROTECTED_SPANS = /\[(?:表情|CQ:)[^[\]\r\n]*\]|(?:https?:\/\/|www\.)[^\s<>"'()[\]，。！？；：、【】]+/giu;
+
 export interface SplitOptions {
   /**
    * 一条草稿最多发几条。超出的并成最后一条。
    * 防的是「一份长报告拆成二十个气泡」——那既像刷屏,也离 QQ 风控更近一步。
    */
   maxChunks: number;
+  /** 指定时只按这个字面字符串拆分，网址及表情标记内的分隔符保留。 */
+  delimiter?: string;
 }
 
 /** 拆成要逐条发送的正文。整段没有断点时返回单元素数组(与不拆等价)。 */
 export function splitForSending(text: string, opts: SplitOptions): string[] {
   const max = Number.isFinite(opts.maxChunks) ? Math.max(1, Math.floor(opts.maxChunks)) : 1;
-  // 统一换行:Windows 那边来的草稿可能是 CRLF
-  const src = text.replace(/\r\n?/g, '\n');
+  const delimiter = opts.delimiter;
+  // 按换行拆时兼容 Windows 草稿。其他分隔符保留段内换行的原样。
+  const src = !delimiter || delimiter === '\n' ? text.replace(/\r\n?/g, '\n') : text;
+  const chunks = delimiter ? splitOnDelimiter(src, delimiter) : splitOnSentences(src);
+  if (chunks.length <= max) return chunks;
+  // 上限之外的正文合并到最后一条，保留段落边界。
+  return [...chunks.slice(0, max - 1), chunks.slice(max - 1).join('\n')];
+}
 
+function splitOnDelimiter(src: string, delimiter: string): string[] {
+  const spans = src.matchAll(PROTECTED_SPANS);
+  let protectedSpan = spans.next().value;
+  const chunks: string[] = [];
+  let start = 0;
+  let index = src.indexOf(delimiter);
+  while (index !== -1) {
+    const end = index + delimiter.length;
+    while (protectedSpan && protectedSpan.index + protectedSpan[0].length <= index) {
+      protectedSpan = spans.next().value;
+    }
+    // 分隔符的任何部分碰到受保护的内容，都保留原文。
+    if (protectedSpan && protectedSpan.index < end) {
+      index = src.indexOf(delimiter, protectedSpan.index + protectedSpan[0].length);
+      continue;
+    }
+    chunks.push(src.slice(start, index).trim());
+    start = end;
+    index = src.indexOf(delimiter, start);
+  }
+  chunks.push(src.slice(start).trim());
+  return chunks.filter(Boolean);
+}
+
+function splitOnSentences(src: string): string[] {
   const chunks: string[] = [];
   let buf = '';
   let depth = 0; // 方括号深度 > 0 = 在标记内部
@@ -84,7 +119,5 @@ export function splitForSending(text: string, opts: SplitOptions): string[] {
   }
   flush();
 
-  if (chunks.length <= max) return chunks;
-  // 超出上限:前 max-1 条照发,剩下的并成一条(用换行接回去,保住原来的分段)。
-  return [...chunks.slice(0, max - 1), chunks.slice(max - 1).join('\n')];
+  return chunks;
 }

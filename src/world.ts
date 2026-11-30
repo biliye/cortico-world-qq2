@@ -36,7 +36,7 @@ import { IMAGE_KIND_IDS, LabelStore, kindLabel, normalizeKind } from './labels.t
 import { FileLibrary, extOf, formatBytes, type FileRecord } from './files.ts';
 import { isGif } from './gif-preview.ts';
 import { transcribeVoice } from './asr.ts';
-import { SPLIT_DEFAULTS, VOICE_DEFAULTS, FILES_DEFAULTS, ASR_DEFAULTS, DIGEST_DEFAULTS, type QQImagesConfig, type QQSendSplitConfig, type QQVoiceConfig, type QQFilesConfig, type QQAsrConfig, type QQDigestConfig } from './config.ts';
+import { SPLIT_DEFAULTS, VOICE_DEFAULTS, FILES_DEFAULTS, ASR_DEFAULTS, DIGEST_DEFAULTS, sendSplitDelimiter, type QQImagesConfig, type QQSendSplitConfig, type QQVoiceConfig, type QQFilesConfig, type QQAsrConfig, type QQDigestConfig } from './config.ts';
 import { planVoiceBars, billableChars, type SayResult } from './voice.ts';
 
 /** `qq_draft` → `qq2_draft`:本包的工具名与内建 qq World 的错开(内建那些名字已被占用)。 */
@@ -981,12 +981,19 @@ export class QQ2World implements World {
     const mode = this.mode === 'digest'
       ? `${MODE_LABEL.digest}(digest, 每 ${minutes} 分钟一份摘要)`
       : `${MODE_LABEL[this.mode]}(${this.mode})`;
+    const delimiter = sendSplitDelimiter(this.cfg.split);
+    const split = this.cfg.split?.enabled === false
+      ? '自动拆句已关闭，草稿会整段发出。'
+      : delimiter === undefined
+        ? '草稿会在换行和句末标点处自动拆分。自然地写出完整草稿即可。'
+        : '用' + (delimiter === '\n' ? '真正的换行' : '分隔符 ' + JSON.stringify(delimiter))
+          + '划分 QQ 消息。其余标点保留在原段。';
+    const vars = { 'qq.mode': mode, 'qq.digest': String(minutes), 'qq.split': split };
     if (!idn && this.cachedDynamicContext !== undefined) {
       return {
+        ...vars,
         'qq.conversations': this.cachedDynamicContext,
         'qq.identity': '',
-        'qq.mode': mode,
-        'qq.digest': String(minutes),
       };
     }
     const lines: string[] = [];
@@ -1008,10 +1015,9 @@ export class QQ2World implements World {
     const conversations = lines.join('\n');
     if (idn) this.cachedDynamicContext = conversations;
     return {
+      ...vars,
       'qq.conversations': conversations,
       'qq.identity': idn ? `你的QQ号是${idn.selfId}。` : '',
-      'qq.mode': mode,
-      'qq.digest': String(minutes),
     };
   }
 
@@ -2402,7 +2408,13 @@ export class QQ2World implements World {
     const chunks =
       splitCfg?.enabled === false
         ? (opts.text.trim() ? [opts.text] : [])
-        : splitForSending(opts.text, { maxChunks: splitCfg?.maxChunks ?? SPLIT_DEFAULTS.maxChunks });
+        : splitForSending(opts.text, {
+          maxChunks: splitCfg?.maxChunks ?? SPLIT_DEFAULTS.maxChunks,
+          delimiter: sendSplitDelimiter(splitCfg),
+        });
+    if (!opts.voice && !imageBase64 && chunks.length === 0) {
+      return { state: 'failed', ids: [], receipt: '[发送失败] 拆分后没有可发送的正文，请重写草稿。' };
+    }
     const parts: Array<{ text: string; image: boolean; reply: boolean; voice: boolean }> = opts.voice
       ? [{ text: '', image: false, reply: false, voice: true }]
       : chunks.length
