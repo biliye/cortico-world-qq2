@@ -83,20 +83,22 @@ let mock: MockNapCat;
 let mod: QQ2World;
 let host: SendHost;
 let dataDir: string;
+let splitConfig: typeof SPLIT_DEFAULTS;
 
 async function boot(split: Partial<typeof SPLIT_DEFAULTS> = {}): Promise<void> {
   mock = new MockNapCat({ port: 0, groupId: GROUP, selfId: SELF, selfNickname: 'bot', groupName: '深夜食堂' });
   const port = await mock.start();
   host = new SendHost();
   dataDir = mkdtempSync(join(tmpdir(), 'qq2-send-'));
+  // 间隔设 0，让测试只覆盖拆句与发送。
+  splitConfig = { ...SPLIT_DEFAULTS, intervalMs: 0, ...split };
   mod = new QQ2World({
     wsUrl: `ws://127.0.0.1:${port}`,
     groups: [GROUP],
     privates: [FRIEND],
     token: '',
     dataDir,
-    // 间隔设 0:这是测拆句,不是测节奏
-    split: { ...SPLIT_DEFAULTS, intervalMs: 0, ...split },
+    split: splitConfig,
   });
   await mod.start(host.host);
   await mod.waitReady();
@@ -334,6 +336,65 @@ describe('普通文件草稿', () => {
 });
 
 describe('一条草稿拆成几条发(真回路)', () => {
+  it.each([
+    ['群聊', 'group:' + GROUP, 'send_group_msg', undefined, '收到！我去看看。/n晚点回你。'],
+    ['私聊', 'private:' + FRIEND, 'send_private_msg', '|||', '收到！我去看看。|||晚点回你。'],
+    ['真实换行', 'private:' + FRIEND, 'send_private_msg', '\\n', '收到！我去看看。\r\n晚点回你。'],
+  ])('热切换拆句方式后发送：%s', async (_name, to, action, delimiter, text) => {
+    splitConfig.mode = '按分隔符';
+    splitConfig.delimiter = delimiter;
+    const expectedHint = delimiter === '\\n' ? '真正的换行' : (delimiter ?? '/n');
+    const hint = mod.envPromptVars()['qq.split'];
+    expect(hint).toContain(expectedHint);
+    if (delimiter !== '\\n') {
+      expect(hint).toContain('裸链接后留一个空格，再写正文或分隔符');
+      expect(hint).toContain('https://example.com/docs ' + expectedHint + '再聊');
+      expect(hint).toContain('https://example.com/docs 先看说明' + expectedHint + '再聊');
+      expect(hint).toContain('<https://example.com/docs>先看说明' + expectedHint + '再聊');
+    }
+
+    await tool('qq2_draft').handler({ to, text }, bareCtx);
+    const receipt = String(await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx));
+    expect(mock.outbox.map((entry) => entry.action)).toEqual([action, action]);
+    expect(mock.outbox.map(textOf)).toEqual(['收到！我去看看。', '晚点回你。']);
+    expect(receipt).toContain('拆 2 条');
+    for (const entry of mock.outbox) expect(receipt).toContain('#' + entry.message_id);
+  });
+
+  it('分隔符模式关闭自动拆句后整段发出', async () => {
+    Object.assign(splitConfig, { enabled: false, mode: '按分隔符' });
+    const text = '一。/n二。';
+    await tool('qq2_draft').handler({ to: 'private:' + FRIEND, text }, bareCtx);
+    await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    expect(mock.outbox.map(textOf)).toEqual([text]);
+  });
+
+  it.each([
+    { label: '路径内的撇号', first: "看 https://example.com/wiki/O'Reilly/news", gap: ' ' },
+    { label: '紧贴网址的表情', first: '看 https://example.com[表情:微笑]', gap: '' },
+    { label: '中文网址路径的全角冒号', first: '看 https://example.com/wiki/问答：指南/news', gap: ' ' },
+    { label: '网址后的句号', first: '看 https://example.com/wiki/指南。', gap: '' },
+    { label: '网址后直接接中文正文', first: '资料在 https://example.com/docs，先看说明', gap: '', next: '明天再核对' },
+    { label: '网址路径的句号与 /news', first: '看 https://example.com/wiki/指南。/news', gap: ' ' },
+    { label: '网址后留空格再接正文', first: '资料在 https://example.com/docs 先看说明', gap: '' },
+    { label: '复杂裸链接后留空格再接正文', first: 'https://example.com/wiki/指南。/n章节 先看说明', gap: '' },
+    { label: '尖括号包裹复杂链接再接正文', first: '<https://example.com/wiki/指南。/n章节>先看说明', gap: '' },
+  ])('默认分隔符保留$label', async ({ first, gap, next = '再聊' }) => {
+    splitConfig.mode = '按分隔符';
+    await tool('qq2_draft').handler({ to: 'group:' + GROUP, text: first + gap + '/n' + next }, bareCtx);
+    const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    expect(mock.outbox.map(textOf)).toEqual([first, next]);
+    expect(receipt).toContain('拆 2 条');
+  });
+
+  it('只有分隔符的草稿不向桥提交空消息', async () => {
+    splitConfig.mode = '按分隔符';
+    await tool('qq2_draft').handler({ to: 'private:' + FRIEND, text: '/n /n' }, bareCtx);
+    const receipt = await tool('qq2_confirm').handler({ decision: 'send' }, bareCtx);
+    expect(receipt).toContain('拆分后没有可发送的正文');
+    expect(mock.outbox).toHaveLength(0);
+  });
+
   it('他给的那段:四条,顺序与正文都对得上,回执写明拆了几条与各消息号', async () => {
     const draft = await tool('qq2_draft').handler({ to: `group:${GROUP}`, text: HIS_EXAMPLE }, bareCtx);
     expect(String(draft)).toContain('群「深夜食堂」');

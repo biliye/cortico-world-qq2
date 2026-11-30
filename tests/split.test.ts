@@ -89,3 +89,134 @@ describe('splitForSending', () => {
     expect(splitForSending('一。二。', { maxChunks: 1 })).toEqual(['一。\n二。']);
   });
 });
+
+describe('按分隔符拆分', () => {
+  it('只按 /n 拆，保留段内标点和真正的换行', () => {
+    expect(splitForSending('收到！我去看看。\r\n现在出门。/n晚点回你。', { ...opts, delimiter: '/n' }))
+      .toEqual(['收到！我去看看。\r\n现在出门。', '晚点回你。']);
+  });
+
+  it('自定义字符串按字面匹配，忽略连续、开头和结尾的空段', () => {
+    expect(splitForSending('||| 一 ||| ||| 二 |||', { ...opts, delimiter: '|||' })).toEqual(['一', '二']);
+    expect(splitForSending('一Aa二AA三', { ...opts, delimiter: 'Aa' })).toEqual(['一', '二AA三']);
+  });
+
+  it('保护链接和表情标记，链接以空白或中文句读结束后仍可拆分', () => {
+    const url = 'https://example.com/news?q=/n';
+    const face = '[表情包:/n.png]';
+    expect(splitForSending('见 ' + url + '。/n' + face + '/n下次聊', { ...opts, delimiter: '/n' }))
+      .toEqual(['见 ' + url + '。', face, '下次聊']);
+    expect(splitForSending(url + ' /n下次聊', { ...opts, delimiter: '/n' }))
+      .toEqual([url, '下次聊']);
+  });
+
+  it('用真实换行作分隔符时兼容 CRLF，保留段内句末标点', () => {
+    expect(splitForSending('一。二！\r\n\r\n三？四。', { ...opts, delimiter: '\n' }))
+      .toEqual(['一。二！', '三？四。']);
+  });
+
+  it.each([
+    'https://example.com/wiki/Guide_(topic)/news',
+    'https://example.com/wiki/part)/news',
+    'https://[2001:db8::1]/news',
+    'https://example.com/wiki/指南：/news',
+    'https://example.com/wiki/章节。更新？甲，乙/news',
+  ])('保留网址 %s 里的 /n，只在链接外拆分', (url) => {
+    expect(splitForSending('看 ' + url + ' /n再聊', { ...opts, delimiter: '/n' }))
+      .toEqual(['看 ' + url, '再聊']);
+  });
+
+  it.each([
+    'https://example.com/wiki/指南。/news',
+    'https://example.com/wiki/指南。/n章节',
+    'https://example.com/wiki/指南，甲乙/n章节',
+    'https://example.com/wiki/指南。/n章节?topic=甲，乙&next=/news#note',
+    'www.example.com/wiki/指南。/news',
+  ])('空白分隔符优先，完整保留 %s', (url) => {
+    expect(splitForSending(url + '\t /n后文/n第三条', { ...opts, delimiter: '/n' }))
+      .toEqual([url, '后文', '第三条']);
+  });
+
+  it('没有显式分隔时保留看起来仍是网址路径的 /news', () => {
+    const url = 'https://example.com/wiki/指南。/news';
+    expect(splitForSending(url, { ...opts, delimiter: '/n' })).toEqual([url]);
+  });
+
+  it.each([' ', '\t', '\r\n', '　'])('裸链接后有空白 %j 时正文可以直接继续', (space) => {
+    const url = 'https://example.com/wiki/指南。/n章节';
+    const draft = url + space + '先看说明';
+    expect(splitForSending(draft, { ...opts, delimiter: '/n' })).toEqual([draft]);
+    expect(splitForSending(draft + '/n再聊/n下次见', { ...opts, delimiter: '/n' }))
+      .toEqual([draft, '再聊', '下次见']);
+  });
+
+  it('自定义分隔符也用空白确定裸链接的末尾', () => {
+    const draft = 'www.example.com/wiki/指南。|||章节 See the guide';
+    expect(splitForSending(draft + '|||Bye', { ...opts, delimiter: '|||' })).toEqual([draft, 'Bye']);
+  });
+
+  it('包裹符优先于链接和后文之间的空白', () => {
+    const link = "'https://example.com/wiki/O'Reilly。/n章节'";
+    expect(splitForSending(link + '/n再聊 明天见', { ...opts, delimiter: '/n' }))
+      .toEqual([link, '再聊 明天见']);
+    expect(splitForSending(link + '先看说明/n再聊 明天见', { ...opts, delimiter: '/n' }))
+      .toEqual([link + '先看说明', '再聊 明天见']);
+    const withApostrophe = "'https://example.com/wiki/O'中文。/n章节'";
+    expect(splitForSending(withApostrophe + '/n再聊 明天见', { ...opts, delimiter: '/n' }))
+      .toEqual([withApostrophe, '再聊 明天见']);
+  });
+
+  it.each([
+    ['<', '>'],
+    ['[指南](', ')'],
+    ['"', '"'],
+    ["'", "'"],
+    ['《', '》'],
+    ['「', '」'],
+    ['（', '）'],
+  ])('优先用 %s 和 %s 确定明确包裹的网址范围', (open, close) => {
+    const link = open + 'https://example.com/wiki/指南。/n章节' + close;
+    expect(splitForSending(link + '/n后文', { ...opts, delimiter: '/n' }))
+      .toEqual([link, '后文']);
+  });
+
+  it('自定义分隔符也优先使用明确的链接边界', () => {
+    const url = 'https://example.com/wiki/指南。|||章节';
+    expect(splitForSending(url + ' |||后文', { ...opts, delimiter: '|||' }))
+      .toEqual([url, '后文']);
+    expect(splitForSending('https://example.com/docs，先看说明|||后文', { ...opts, delimiter: '|||' }))
+      .toEqual(['https://example.com/docs，先看说明', '后文']);
+  });
+
+  it('Markdown 链接的外层括号仍是网址的边界', () => {
+    const link = '[指南](https://example.com/wiki/Guide_(topic)/news)';
+    expect(splitForSending(link + '/n再聊', { ...opts, delimiter: '/n' }))
+      .toEqual([link, '再聊']);
+  });
+
+  it('区分网址路径内的撇号和外层单引号', () => {
+    const link = "'https://example.com/wiki/O'Reilly/news'";
+    expect(splitForSending(link + '/n再聊', { ...opts, delimiter: '/n' })).toEqual([link, '再聊']);
+  });
+
+  it.each(['[表情包:/n.png]', '[CQ:image,file=/n.png]'])('保护紧贴网址的标记 %s', (marker) => {
+    const first = 'https://example.com' + marker;
+    expect(splitForSending(first + '/n再聊', { ...opts, delimiter: '/n' })).toEqual([first, '再聊']);
+  });
+
+  it('紧贴网址的表情标记也给出明确的链接边界', () => {
+    const first = 'https://example.com/wiki/指南。/n章节[表情:微笑]';
+    expect(splitForSending(first + '/n后文', { ...opts, delimiter: '/n' })).toEqual([first, '后文']);
+  });
+
+  it('空格能消除 ASCII 后文和网址路径之间的歧义', () => {
+    const url = 'https://example.com/wiki/指南。/news';
+    expect(splitForSending(url + ' /nSee you/nBye', { ...opts, delimiter: '/n' }))
+      .toEqual([url, 'See you', 'Bye']);
+  });
+
+  it('只剩空段时不生成消息，超出上限的段用换行合并', () => {
+    expect(splitForSending(' /n /n ', { ...opts, delimiter: '/n' })).toEqual([]);
+    expect(splitForSending('一/n二/n三', { maxChunks: 2, delimiter: '/n' })).toEqual(['一', '二\n三']);
+  });
+});
