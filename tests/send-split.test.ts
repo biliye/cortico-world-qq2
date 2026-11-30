@@ -370,6 +370,8 @@ describe('一条草稿拆成几条发(真回路)', () => {
   it.each([
     { label: '路径内的撇号', first: "看 https://example.com/wiki/O'Reilly/news", gap: ' ' },
     { label: '紧贴网址的表情', first: '看 https://example.com[表情:微笑]', gap: '' },
+    { label: '中文网址路径的全角冒号', first: '看 https://example.com/wiki/问答：指南/news', gap: ' ' },
+    { label: '网址后的句号', first: '看 https://example.com/wiki/指南。', gap: '' },
   ])('默认分隔符保留$label', async ({ first, gap }) => {
     splitConfig.mode = '按分隔符';
     await tool('qq2_draft').handler({ to: 'group:' + GROUP, text: first + gap + '/n再聊' }, bareCtx);

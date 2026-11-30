@@ -40,7 +40,8 @@ const CLOSERS = new Set(['”', '’', '」', '』', '》', '〉', '）', ')', '
 
 const QQ_MARKER = /\[(?:表情|CQ:)[^[\]\r\n]*\]/iyu;
 const PROTECTED_START = new RegExp(QQ_MARKER.source + '|https?://|www\\.', 'giu');
-const URL_BOUNDARY = /[\s<>"，。！？；：、【】]/u;
+const URL_BOUNDARY = /[\s<>"]/u;
+const SENTENCE_END_PUNCTUATION = /[。！？…]/u;
 
 export interface SplitOptions {
   /**
@@ -78,6 +79,8 @@ function* protectedSpans(src: string, delimiter: string): Generator<{ start: num
       for (; end < src.length; end += 1) {
         const ch = src[end]!;
         if (URL_BOUNDARY.test(ch)) break;
+        // 全角标点可出现在路径里。只有句末标点紧接分隔符时，才视为句子结束。
+        if (SENTENCE_END_PUNCTUATION.test(ch) && src.startsWith(delimiter, end + 1)) break;
         if (ch === '[') {
           marker.lastIndex = end;
           if (marker.test(src)) break;
@@ -85,7 +88,8 @@ function* protectedSpans(src: string, delimiter: string): Generator<{ start: num
         // 撇号是合法 URL 字符。单引号包裹的链接只在收尾位置结束。
         if (ch === "'" && opener === "'") {
           const next = src[end + 1];
-          if (next === undefined || URL_BOUNDARY.test(next) || next === ')' || next === ']'
+          if (next === undefined || URL_BOUNDARY.test(next) || SENTENCE_END_PUNCTUATION.test(next)
+            || next === ')' || next === ']'
             || src.startsWith(delimiter, end + 1)) break;
         }
         if (closer) {

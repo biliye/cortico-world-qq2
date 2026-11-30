@@ -119,6 +119,8 @@ describe('按分隔符拆分', () => {
     'https://example.com/wiki/Guide_(topic)/news',
     'https://example.com/wiki/part)/news',
     'https://[2001:db8::1]/news',
+    'https://example.com/wiki/指南：/news',
+    'https://example.com/wiki/章节。更新？甲，乙/news',
   ])('保留网址 %s 里的 /n，只在链接外拆分', (url) => {
     expect(splitForSending('看 ' + url + ' /n再聊', { ...opts, delimiter: '/n' }))
       .toEqual(['看 ' + url, '再聊']);
