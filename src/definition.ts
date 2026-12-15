@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { type QQConfigSection, QQ_DEFAULTS, QQ_SECRETS } from './config.ts';
 import { IMAGES_DEFAULTS, SPLIT_DEFAULTS, VOICE_DEFAULTS, FILES_DEFAULTS, ASR_DEFAULTS, DIGEST_DEFAULTS } from './config.ts';
 import { QQ2World, QQ2_TOOL_DECLS, enabledRosterIds } from './world.ts';
-import { isQQMode } from './modes.ts';
+import { normalizeQQMode } from './modes.ts';
 import { synthesize, saySettingsOf, type SayResult } from './voice.ts';
 import { VISION_DEFAULTS, VisionService, type VisionConfig } from './onebot/vision.ts';
 import { OpenRouterVLMClient } from './onebot/vlm.ts';
@@ -73,7 +73,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         groups: enabledRosterIds(cfg.groups),
         privates: enabledRosterIds(cfg.privates),
         token: cfg.token,
-        mode: isQQMode(cfg.mode) ? cfg.mode : undefined,
+        mode: normalizeQQMode(cfg.mode),
+        liveConfig: cfg,
         timezone: ctx.timezone,
         dataDir: ctx.dataDir,
         attachImages: (groupId) => attachOf.get(Number(groupId)) ?? true,
@@ -142,8 +143,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
   describe: {
     tools: describeTools(QQ2_TOOL_DECLS, {
       qq2_mode: {
-        zh: '选群聊消息怎么到你手上:攒批(默认)、专注、压缩、睡眠四档;压缩还能顺手改窗口分钟数。写回配置,重启仍在这一档。',
-        en: 'Chooses how group-chat messages reach you — batch (default), focus, digest or sleep; for digest also sets the window in minutes. Written back to config and kept across a restart.',
+        zh: '选群聊消息怎么到你手上:攒批(默认)、压缩、睡眠三档;压缩还能顺手改窗口分钟数。写回配置,重启仍在这一档。',
+        en: 'Chooses how group-chat messages reach you — batch (default), digest or sleep; for digest also sets the window in minutes. Written back to config and kept across a restart.',
       },
       qq2_draft: {
         zh: '暂存一条 QQ 消息或一个文件。确认后才发送，未确认的草稿在本轮结束时作废。',
@@ -170,8 +171,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         en: 'Asks the auxiliary vision model a question about an image; present only when auxiliary vision is set up.',
       },
       qq2_get_image: {
-        zh: '按 IMG 编号取图，GIF 默认挂九宫图，设 original=true 取原件。盘上有就不联网。',
-        en: 'Fetch an image by its IMG id. GIFs default to a nine-frame preview. Set original=true for the GIF file. Uses the local copy when available.',
+        zh: '按 IMG 编号取图，GIF 默认同时挂九宫图预览和原 GIF 句柄（存原图用后者），设 original=true 直接返回 GIF 视觉图。盘上有就不联网。',
+        en: 'Fetch an image by its IMG id. GIFs return a nine-frame preview plus a binary handle for the original GIF (set original=true to attach the GIF directly). Uses the local copy when available.',
       },
       qq2_image_tag: {
         zh: '给一张来过的图起个自己的名字和固定类别(表情包/合影/信/截图/其他);同内容的图共用一条标签。',
@@ -194,15 +195,15 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
       {
         type: 'qq.message',
         description: {
-          zh: '监听的群或私聊里来了消息;群里被@时立即投递。',
-          en: 'A message in a watched group or private chat; delivered at once when the bot is mentioned in a group.',
+          zh: '监听的群或私聊里来了消息;群里被@或引用回复你时立即投递。',
+          en: 'A message in a watched group or private chat; delivered at once when the bot is mentioned or quoted in a group.',
         },
       },
       {
         type: 'qq.digest',
         description: {
-          zh: '压缩挡到点结账:这一窗的群消息折成一份摘要,每个群几行、只留开头;被@ 与私聊不在这里。',
-          en: 'A digest settled at the end of a compression window: the window\'s group messages folded into a few lines per group (beginnings only); @mentions and private chats are not included.',
+          zh: '压缩挡到点结账:这一窗的群消息折成一份摘要,每个群几行、只留开头;被@、引用回复你、戳你与私聊不在这里。',
+          en: 'A digest settled at the end of a compression window: the window\'s group messages folded into a few lines per group (beginnings only); @mentions, replies to you, pokes to you, and private chats are not included.',
         },
       },
       {
@@ -261,7 +262,7 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
       },
       {
         type: 'qq.poke',
-        description: { zh: '群里有人戳了戳某人。', en: 'Someone in a group poked someone.' },
+        description: { zh: '群或私聊里有人戳了戳某人;戳到你时立即投递。', en: 'Someone poked someone in a group or private chat; delivered at once when poking you.' },
       },
       {
         type: 'qq.watch',

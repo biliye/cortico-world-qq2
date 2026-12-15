@@ -37,6 +37,8 @@ interface OneBotDriverOptions {
   reconnectMaxMs?: number;
   /** API调用默认超时,缺省 DEFAULT_API_TIMEOUT_MS */
   apiTimeoutMs?: number;
+  /** WS 心跳周期(毫秒),默认 30000;设为 0 关闭心跳检测 */
+  heartbeatIntervalMs?: number;
 }
 
 interface PendingCall {
@@ -56,6 +58,10 @@ export const RETCODE_UNSUPPORTED_ACTION = 1404;
 
 /** API调用默认超时 */
 export const DEFAULT_API_TIMEOUT_MS = 10000;
+/** WS 心跳检测周期：定期 ping，超时无响应主动断连重连 */
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+/** 身份初始化失败后的后台重试间隔 */
+const IDENTITY_RETRY_MS = 5_000;
 
 /** 请求还没提交，WebSocket 在调用时未打开。 */
 export class OneBotNotConnectedError extends Error {}
@@ -78,6 +84,9 @@ export class OneBotDriver {
   private pending = new Map<string, PendingCall>();
   private backoffMs: number;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private identityRetryTimer?: ReturnType<typeof setTimeout>;
+  private lastActivityMs = 0;
   private eventCbs: Array<(ev: OneBotEvent) => void> = [];
   private readyCbs: Array<() => void> = [];
 
@@ -149,6 +158,8 @@ export class OneBotDriver {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.clearHeartbeat();
+    this.clearIdentityRetry();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -243,12 +254,16 @@ export class OneBotDriver {
       }
       this.connected = true;
       this.backoffMs = this.opts.reconnectBaseMs ?? 1000;
+      this.lastActivityMs = Date.now();
+      this.startHeartbeat(ws);
       this.log.info('WS已连接', { wsUrl: this.opts.wsUrl });
       void (async () => {
+        let identityOk = false;
         try {
           await this.initIdentity();
+          identityOk = true;
         } catch (err) {
-          this.log.warn('身份初始化失败(连接仍可用)', {
+          this.log.warn('身份初始化失败(连接仍可用,稍后重试)', {
             error: err instanceof Error ? err.message : String(err),
           });
         }
@@ -256,13 +271,21 @@ export class OneBotDriver {
           settle();
           return;
         }
+        if (!identityOk) this.scheduleIdentityRetry(ws);
         for (const cb of [...this.readyCbs]) cb();
         settle();
       })();
     });
 
+    ws.on('pong', () => {
+      if (!this.stopped && this.ws === ws) this.lastActivityMs = Date.now();
+    });
+
     ws.on('message', (data) => {
-      if (!this.stopped && this.ws === ws) this.handleMessage(String(data));
+      if (!this.stopped && this.ws === ws) {
+        this.lastActivityMs = Date.now();
+        this.handleMessage(String(data));
+      }
     });
 
     ws.on('error', (err) => {
@@ -273,6 +296,8 @@ export class OneBotDriver {
       const isCurrent = this.ws === ws;
       const wasConnected = this.connected;
       if (isCurrent) {
+        this.clearHeartbeat();
+        this.clearIdentityRetry();
         this.ws = undefined;
         this.connected = false;
         this.rejectAllPending(new Error('WS连接已断开'));
@@ -281,6 +306,70 @@ export class OneBotDriver {
       settle();
       if (isCurrent && !this.stopped) this.scheduleReconnect();
     });
+  }
+
+  private startHeartbeat(ws: WebSocket): void {
+    this.clearHeartbeat();
+    const intervalMs = this.opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    const staleMs = intervalMs * 2 + Math.min(5000, intervalMs);
+    this.heartbeatTimer = setInterval(() => {
+      if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.clearHeartbeat();
+        return;
+      }
+      if (Date.now() - this.lastActivityMs > staleMs) {
+        this.log.warn('WS 心跳超时，主动断开重连', { silentMs: Date.now() - this.lastActivityMs });
+        this.clearHeartbeat();
+        ws.terminate();
+        return;
+      }
+      try {
+        ws.ping();
+      } catch {
+        this.clearHeartbeat();
+        ws.terminate();
+      }
+    }, intervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  private scheduleIdentityRetry(ws: WebSocket): void {
+    this.clearIdentityRetry();
+    this.identityRetryTimer = setTimeout(() => {
+      this.identityRetryTimer = undefined;
+      if (this.stopped || this.ws !== ws || !this.connected) return;
+      void this.initIdentity().then(
+        () => {
+          if (!this.stopped && this.ws === ws) {
+            for (const cb of [...this.readyCbs]) cb();
+          }
+        },
+        (err) => {
+          this.log.warn('身份重试仍失败', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (!this.stopped && this.ws === ws && this.connected) {
+            this.scheduleIdentityRetry(ws);
+          }
+        },
+      );
+    }, IDENTITY_RETRY_MS);
+    this.identityRetryTimer.unref?.();
+  }
+
+  private clearIdentityRetry(): void {
+    if (this.identityRetryTimer) {
+      clearTimeout(this.identityRetryTimer);
+      this.identityRetryTimer = undefined;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -305,6 +394,15 @@ export class OneBotDriver {
     };
     const selfId = Number(login?.user_id);
     const nickname = String(login?.nickname ?? '');
+    if (!Number.isFinite(selfId) || selfId <= 0) {
+      throw new Error(`get_login_info 返回无效账号: ${String(login?.user_id)}`);
+    }
+    // 拿到自身 QQ 号立刻写入 identity，不等后续逐群查询完成，避免启动窗口里 selfId 为空导致漏判 @
+    this.identity = {
+      selfId,
+      nickname,
+      groups: new Map(this.identity?.groups ?? []),
+    };
 
     const groups = new Map<number, { groupName: string; card: string }>();
     for (const gid of this.groups) {

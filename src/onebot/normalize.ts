@@ -20,6 +20,7 @@ export interface Segment {
 export interface OneBotGroupMessage {
   post_type: string;
   message_type?: string;
+  self_id?: number | string;
   group_id?: number;
   user_id: number;
   message_id: number;
@@ -155,6 +156,8 @@ export interface RenderContext {
    * 查不到时,对应的引用回复走异步取原文。
    */
   knowsMessage: (messageId: number | string) => boolean;
+  /** 这条平台 message_id 是否是 bot 自己发出的消息（用于引用回复唤醒）。 */
+  isSelfMessage?: (messageId: number | string) => boolean;
   /** 已知称呼解析(可选):@别人时尝试用称呼替代QQ号 */
   nameOf?: (qq: string) => string | undefined;
   /** 图片渲染策略(能力协商产物);缺省=降级`[图片]` */
@@ -270,8 +273,8 @@ export function renderIncoming(
         break;
       }
       case 'at': {
-        const qq = String(data.qq ?? '');
-        if (qq === String(ctx.selfId)) {
+        const qq = String(data.qq ?? '').trim();
+        if (ctx.selfId > 0 && qq === String(ctx.selfId)) {
           mentionedSelf = true;
           parts.push({ text: `@${ctx.selfName}(你)`, isToken: true });
         } else if (qq === 'all') {
@@ -284,7 +287,10 @@ export function renderIncoming(
         break;
       }
       case 'reply': {
-        const mid = String(data.id ?? '');
+        const mid = String(data.id ?? '').trim();
+        if (mid && ctx.isSelfMessage?.(mid)) {
+          mentionedSelf = true;
+        }
         parts.push({
           text: ctx.knowsMessage(mid)
             ? `[回复#${mid}]`

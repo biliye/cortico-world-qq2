@@ -61,30 +61,30 @@ describe('modeAwareHost', () => {
     expect(recorded).toEqual([{ event: groupMessage(), opts: { deliver: false } }]);
   });
 
-  it('专注:群事件改成 flush', async () => {
+  it('攒批:普通群消息原样透传，带 mention 时强制 flush', async () => {
     const recorded: Recorded[] = [];
-    await hostWith('focus', recorded).pushEvent(groupMessage(), { trigger: 'debounce' });
-    expect(recorded[0]?.opts).toEqual({ trigger: 'flush' });
-  });
-
-  it('攒批:调用方给的 trigger 原样传下去(被@ 的 flush 不被抹掉)', async () => {
-    const recorded: Recorded[] = [];
-    await hostWith('batch', recorded).pushEvent(groupMessage(), { trigger: 'flush' });
-    expect(recorded[0]?.opts).toEqual({ trigger: 'flush' });
+    await hostWith('batch', recorded).pushEvent(groupMessage(), { trigger: 'debounce' });
+    const mentioned = {
+      ...groupMessage(),
+      meta: { conv: { kind: 'group', id: 100 }, mention: true },
+    } as PushedEvent;
+    await hostWith('batch', recorded).pushEvent(mentioned, { trigger: 'debounce' });
+    expect(recorded[0]?.opts).toEqual({ trigger: 'debounce' });
+    expect(recorded[1]?.opts).toEqual({ trigger: 'flush' });
   });
 
   it('三种模式下私聊事件都不被动', async () => {
-    for (const mode of ['batch', 'focus', 'sleep'] as const) {
+    for (const mode of ['batch', 'digest', 'sleep'] as const) {
       const recorded: Recorded[] = [];
       await hostWith(mode, recorded).pushEvent(privateMessage(), { trigger: 'debounce' });
       expect(recorded[0]?.opts, mode).toEqual({ trigger: 'debounce' });
     }
   });
 
-  it('调用方显式写的 deliver:false 优先,睡眠与专注都不改写它', async () => {
-    // 她自己发出去那条 qq.self 的回录就是这种:只落库,不能因为在专注里就被投给她。
+  it('调用方显式写的 deliver:false 优先,各模式都不改写它', async () => {
+    // 她自己发出去那条 qq.self 的回录就是这种:只落库。
     const self = { ...groupMessage(), type: 'qq.self' };
-    for (const mode of ['batch', 'focus', 'sleep'] as const) {
+    for (const mode of ['batch', 'digest', 'sleep'] as const) {
       const recorded: Recorded[] = [];
       await hostWith(mode, recorded).pushEvent(self, { deliver: false });
       expect(recorded[0]?.opts, mode).toEqual({ deliver: false });
@@ -195,11 +195,33 @@ describe('QQ2World', () => {
     for (const n of names) expect(n.startsWith('qq2_')).toBe(true);
   });
 
-  it('配置里的初值就是当前模式;缺省是攒批', () => {
+  it('配置里的初值就是当前模式;缺省是攒批，旧值 focus 兼容为攒批', () => {
     expect(new QQ2World(cfg).currentMode()).toBe('batch');
     expect(new QQ2World({ ...cfg, mode: 'sleep' }).currentMode()).toBe('sleep');
+    expect(new QQ2World({ ...cfg, mode: 'focus' as unknown as QQMode }).currentMode()).toBe('batch');
     // 配置里被写坏的值不生效,回落到默认
     expect(new QQ2World({ ...cfg, mode: 'nonsense' as QQMode }).currentMode()).toBe('batch');
+  });
+
+  it('控制台热改 liveConfig.mode 与 digest.minutes 均保持联动', async () => {
+    const liveConfig = { mode: 'batch' as string };
+    const sharedDigest = { minutes: 10 };
+    const world = new QQ2World({ ...cfg, liveConfig, digest: sharedDigest });
+    const tool = world.tools().find((t) => t.name === 'qq2_mode')!;
+    await tool.handler({ mode: 'digest', minutes: 15 }, {} as Parameters<typeof tool.handler>[1]);
+    expect(liveConfig.mode).toBe('digest');
+    expect(sharedDigest.minutes).toBe(15);
+
+    // 模拟控制台原地改配置：热生效，不被工具调用切断引用
+    sharedDigest.minutes = 30;
+    expect(world.currentDigestMinutes()).toBe(30);
+    liveConfig.mode = 'sleep';
+    expect(world.currentMode()).toBe('sleep');
+
+    // 工具里若仍传旧值 focus，平滑落到 batch
+    const res = String(await tool.handler({ mode: 'focus' }, {} as Parameters<typeof tool.handler>[1]));
+    expect(world.currentMode()).toBe('batch');
+    expect(res).toContain('攒批(batch)');
   });
 
   it('环境提示词带上当前模式', () => {

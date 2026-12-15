@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { QQ_MODES, convOf, isQQMode, planDelivery } from '../src/modes.ts';
+import { QQ_MODES, convOf, isQQMode, normalizeQQMode, planDelivery } from '../src/modes.ts';
 
 const group = { kind: 'group' as const, id: 123 };
 const priv = { kind: 'private' as const, id: 456 };
@@ -23,10 +23,16 @@ describe('convOf', () => {
   });
 });
 
-describe('isQQMode', () => {
-  it('只认四个档位', () => {
-    for (const m of QQ_MODES) expect(isQQMode(m)).toBe(true);
+describe('isQQMode / normalizeQQMode', () => {
+  it('只认三个档位，旧版 focus 通过 normalizeQQMode 兼容成 batch', () => {
+    for (const m of QQ_MODES) {
+      expect(isQQMode(m)).toBe(true);
+      expect(normalizeQQMode(m)).toBe(m);
+    }
+    expect(isQQMode('focus')).toBe(false);
+    expect(normalizeQQMode('focus')).toBe('batch');
     expect(isQQMode('awake')).toBe(false);
+    expect(normalizeQQMode('awake')).toBeUndefined();
     expect(isQQMode(undefined)).toBe(false);
     expect(isQQMode(2)).toBe(false);
   });
@@ -40,37 +46,29 @@ describe('planDelivery', () => {
     }
   });
 
-  it('攒批:不动调用方给的 trigger(被@ 那条 flush 因此仍立即投递)', () => {
+  it('攒批:普通群消息不动调用方 trigger；点名找她时一律 flush', () => {
     expect(planDelivery('batch', group)).toEqual({ deliver: true });
-  });
-
-  it('专注:群里每条都 flush', () => {
-    expect(planDelivery('focus', group)).toEqual({ deliver: true, trigger: 'flush' });
+    expect(planDelivery('batch', group, { mention: true })).toEqual({ deliver: true, trigger: 'flush' });
   });
 
   it('睡眠:群里每条都只落库,不进投递队列', () => {
     expect(planDelivery('sleep', group)).toEqual({ deliver: false });
   });
 
-  it('睡眠 + 被@:仍然唤醒她,而且立即给(唯一的例外口)', () => {
+  it('睡眠 + 点名找她:仍然唤醒她,而且立即给', () => {
     expect(planDelivery('sleep', group, { mention: true })).toEqual({ deliver: true, trigger: 'flush' });
   });
 
-  it('被@ 这条例外只对群生效(私聊与非会话事件本来就不受模式管)', () => {
+  it('点名例外只对群生效(私聊与非会话事件本来就不受模式管)', () => {
     expect(planDelivery('sleep', priv, { mention: true })).toEqual({ deliver: true });
     expect(planDelivery('sleep', null, { mention: true })).toEqual({ deliver: true });
-  });
-
-  it('攒批与专注下 mention 不改变结论(它们本来就投)', () => {
-    expect(planDelivery('batch', group, { mention: true })).toEqual({ deliver: true });
-    expect(planDelivery('focus', group, { mention: true })).toEqual({ deliver: true, trigger: 'flush' });
   });
 
   it('压缩:群里每条只落库并进账本,不立即投', () => {
     expect(planDelivery('digest', group)).toEqual({ deliver: false, accumulate: true });
   });
 
-  it('压缩 + 被@:仍然立刻叫醒,而且不进账本(不会重复说两遍)', () => {
+  it('压缩 + 点名找她:仍然立刻叫醒,而且不进账本(不会重复说两遍)', () => {
     expect(planDelivery('digest', group, { mention: true })).toEqual({ deliver: true, trigger: 'flush' });
   });
 

@@ -35,10 +35,12 @@ class RecordingHost {
   readonly pushed: Recorded[] = [];
 
   readonly host: WorldHost;
+  private blobStore?: LogBlobStore;
 
-  constructor() {
+  constructor(dataDir?: string) {
     const log: Logger = nullLogger();
     const self = this;
+    this.blobStore = dataDir ? new LogBlobStore(dataDir) : undefined;
     this.host = {
       pushEvent: async (
         event: Parameters<WorldHost['pushEvent']>[0],
@@ -59,10 +61,17 @@ class RecordingHost {
       },
       drainPendingEvents: async () => [],
       modelFacts: { model: () => 'test', accepts: () => false, contextWindow: () => undefined },
-      blob: () => null,
+      blob: (handle: string) => self.blobStore?.read(handle) ?? null,
       reportUsage: () => {},
       log,
     } as unknown as WorldHost;
+  }
+
+  internBlobs(blobs: Array<{ bytes?: Uint8Array; mime?: string }> | undefined): string[] {
+    if (!this.blobStore || !blobs) return [];
+    return blobs
+      .filter((b): b is { bytes: Uint8Array; mime: string } => !!b.bytes && !!b.mime)
+      .map((b) => this.blobStore!.put(b.bytes, b.mime));
   }
 
   /** 最近一次 qq.message 推送的投递选项。 */
@@ -181,8 +190,8 @@ async function boot(
     groupName: '深夜食堂',
   });
   const port = await mock.start();
-  host = new RecordingHost();
   dataDir = mkdtempSync(join(tmpdir(), 'qq2-live-'));
+  host = new RecordingHost(dataDir);
   mod = new QQ2World({
     wsUrl: `ws://127.0.0.1:${port}`,
     groups: [GROUP],
@@ -241,11 +250,162 @@ describe('群消息按模式投递(真回路)', () => {
     expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
   });
 
-  it('专注:同一条群消息变成 flush', async () => {
-    await reboot('focus');
+  it('旧配置 focus 平滑兼容为攒批（普通消息 debounce，被@ flush）', async () => {
+    await reboot('focus' as unknown as QQMode);
+    expect(mod.currentMode()).toBe('batch');
     mock.emitGroupMessage({ user_id: 111, text: '在吗' });
     await waitUntil(() => host.messageCount() === 1);
-    expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
+    expect(host.lastMessageOpts()).toEqual({ trigger: 'debounce' });
+  });
+
+  it('引用回复 bot 自己的消息（即使不带 @）在攒批/压缩/睡眠下都会立刻唤醒', async () => {
+    // 先让 bot 发一条消息进 knownMessages（isSelf=true）
+    await callTool('qq2_draft', { to: `group:${GROUP}`, text: '我先说一句' });
+    await callTool('qq2_confirm', { decision: 'send' });
+    const selfMid = mock.outbox.at(-1)!.message_id!;
+    // 再收一条别人的消息（isSelf=false）
+    const otherMid = mock.emitGroupMessage({ user_id: 111, text: '别人说的话' });
+    await waitUntil(() => host.messageCount() === 1);
+
+    for (const mode of ['batch', 'digest', 'sleep'] as const) {
+      mod.setMode(mode);
+      const before = host.messageCount();
+      mock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(selfMid) } },
+          { type: 'text', data: { text: '回你刚才那句' } },
+        ],
+      });
+      await waitUntil(() => host.messageCount() === before + 1);
+      expect(host.lastMessageOpts(), `reply self in ${mode}`).toEqual({ trigger: 'flush' });
+
+      // 引用回复别人的消息不算唤醒
+      mock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(otherMid) } },
+          { type: 'text', data: { text: '回别人的' } },
+        ],
+      });
+      await waitUntil(() => host.messageCount() === before + 2);
+      expect(host.lastMessageOpts(), `reply other in ${mode}`).toEqual(
+        mode === 'batch' ? { trigger: 'debounce' } : { deliver: false },
+      );
+    }
+  });
+
+  it('戳一戳 bot 自己在三档下都会立刻唤醒；戳别人按普通群事件处理', async () => {
+    for (const mode of ['batch', 'digest', 'sleep'] as const) {
+      mod.setMode(mode);
+      const before = host.pushed.filter((p) => p.event.type === 'qq.poke').length;
+      mock.emitPoke({ user_id: 111, target_id: SELF });
+      await waitUntil(() => host.pushed.filter((p) => p.event.type === 'qq.poke').length === before + 1);
+      const selfPoke = host.pushed.filter((p) => p.event.type === 'qq.poke').at(-1);
+      expect(selfPoke?.opts, `poke self in ${mode}`).toEqual({ trigger: 'flush' });
+      expect(selfPoke?.event.meta?.mention).toBe(true);
+
+      mock.emitPoke({ user_id: 111, target_id: 222 });
+      await waitUntil(() => host.pushed.filter((p) => p.event.type === 'qq.poke').length === before + 2);
+      const otherPoke = host.pushed.filter((p) => p.event.type === 'qq.poke').at(-1);
+      expect(otherPoke?.opts, `poke other in ${mode}`).toEqual(
+        mode === 'batch' ? undefined : { deliver: false },
+      );
+    }
+  });
+
+  it('私聊戳一戳也能收到并立即唤醒', async () => {
+    mock.emitPoke({ user_id: PEER, target_id: SELF, group_id: null });
+    await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.poke'));
+    const poke = host.pushed.find((p) => p.event.type === 'qq.poke');
+    expect(poke?.opts).toEqual({ trigger: 'flush' });
+    expect(poke?.event.meta?.conv).toEqual({ kind: 'private', id: PEER });
+  });
+
+  it('身份初始化未完成前收到 @ 仍能借 OneBot self_id 识别并立即唤醒，且丢弃自己回声', async () => {
+    const slowMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: SELF, selfNickname: 'bot' });
+    slowMock.holdLoginInfo = true;
+    const port = await slowMock.start();
+    const slowHost = new RecordingHost();
+    const slowDir = mkdtempSync(join(tmpdir(), 'qq2-slow-'));
+    const slowMod = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      dataDir: slowDir,
+      mode: 'sleep',
+    });
+    const startPromise = slowMod.start(slowHost.host);
+    try {
+      await waitUntil(() => slowMock.connected);
+      // 自己回声（尚未拿到 get_login_info 也应靠 self_id 过滤）
+      slowMock.emitGroupMessage({ user_id: SELF, text: '自己的回声' });
+      // 别人 @ 她（应靠 self_id 命中并立即 flush）
+      slowMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'at', data: { qq: ` ${SELF} ` } },
+          { type: 'text', data: { text: '快醒醒' } },
+        ],
+      });
+      await waitUntil(() => slowHost.messageCount() === 1);
+      expect(slowHost.lastMessageOpts()).toEqual({ trigger: 'flush' });
+      expect(slowHost.pushed[0]?.event.text).toContain('(你)');
+      expect(slowHost.pushed[0]?.event.text).toContain('快醒醒');
+    } finally {
+      slowMock.releaseLoginInfo();
+      await startPromise;
+      await slowMod.stop();
+      await slowMock.close();
+      rmSync(slowDir, { recursive: true, force: true });
+    }
+  });
+
+  it('睡眠下被 @ 带慢图片与转发时，延迟补发的 qq.image / qq.forward 也继承唤醒不被吞掉', async () => {
+    await reboot('sleep', undefined, 0);
+    mock.setMockForward('fwd-1', [
+      { sender: { user_id: 111, nickname: '甲' }, content: [{ type: 'text', data: { text: '转发正文' } }] },
+    ]);
+    mock.emitGroupMessage({
+      user_id: 111,
+      segments: [
+        { type: 'at', data: { qq: String(SELF) } },
+        { type: 'image', data: { url: imageServer.url('a.png') } },
+        { type: 'forward', data: { id: 'fwd-1' } },
+      ],
+    });
+    await waitUntil(() =>
+      host.pushed.some((p) => p.event.type === 'qq.image') &&
+      host.pushed.some((p) => p.event.type === 'qq.forward'),
+    );
+    const imgEv = host.pushed.find((p) => p.event.type === 'qq.image');
+    const fwdEv = host.pushed.find((p) => p.event.type === 'qq.forward');
+    expect(imgEv?.opts).toEqual({ trigger: 'flush' });
+    expect(fwdEv?.opts).toEqual({ trigger: 'flush' });
+  });
+
+  it('JSON 分享卡片保留来源、标题与链接，不再只剩 prompt', async () => {
+    const cardJson = JSON.stringify({
+      prompt: '[分享]示例文章',
+      meta: {
+        news: {
+          tag: '哔哩哔哩',
+          title: '测试视频标题',
+          jumpUrl: 'https://www.bilibili.com/video/BV1test',
+          preview: 'https://example.com/cover.jpg',
+        },
+      },
+    });
+    mock.emitGroupMessage({
+      user_id: 111,
+      segments: [{ type: 'json', data: { data: cardJson } }],
+    });
+    await waitUntil(() => host.messageCount() === 1);
+    const text = String(lastMessage().text);
+    expect(text).toContain('来源:哔哩哔哩');
+    expect(text).toContain('标题:测试视频标题');
+    expect(text).toContain('链接:https://www.bilibili.com/video/BV1test');
   });
 
   it('睡眠:群消息仍然交给 core 落库,但只落库不投递', async () => {
@@ -290,9 +450,9 @@ describe('群消息按模式投递(真回路)', () => {
     expect(host.lastMessageOpts()).toEqual({ trigger: 'debounce' });
   });
 
-  it('睡眠也管住群里的其他事件(戳一戳同样是只落库)', async () => {
+  it('睡眠也管住群里的其他普通事件(别人互戳同样是只落库)', async () => {
     await reboot('sleep');
-    mock.emitPoke({ user_id: 111, target_id: SELF });
+    mock.emitPoke({ user_id: 111, target_id: 222 });
     await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.poke'));
     const poke = host.pushed.find((p) => p.event.type === 'qq.poke');
     expect(poke?.opts).toEqual({ deliver: false });
@@ -458,8 +618,11 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     emit(1);
     await waitUntil(() => events().length === 1);
     const ev = events()[0]!.event as unknown as Record<string, unknown>;
-    const [blob] = blobsOf(ev);
+    const [blob, origBlob] = blobsOf(ev);
     expect(blob?.mime).toBe('image/png');
+    expect(origBlob?.mime).toBe('application/octet-stream');
+    expect(origBlob?.name).toBe('IMG-1.gif');
+    expect(Buffer.from(origBlob!.bytes!)).toEqual(animatedGif());
     expect(String(ev.text)).toContain('GIF 九宫图');
     const png = PNG.sync.read(Buffer.from(blob!.bytes!));
     const gap = 3;
@@ -468,6 +631,18 @@ describe('取图(真回路:真 HTTP 图床)', () => {
       const offset = 4 * (Math.floor(slot / 3) * (GIF_HEIGHT + gap) * png.width + (slot % 3) * (GIF_WIDTH + gap));
       expect(png.data.readUIntBE(offset, 3)).toBe(GIF_COLORS[Math.round(slot * 10 / 8)]);
     }
+
+    // 原 GIF 的二进制 log: 句柄可以直接交给 qq2_draft 发真动图（不再因 octet-stream 被拒）
+    const handles = host.internBlobs(blobsOf(ev));
+    const origHandle = handles[1]!;
+    expect(origHandle).toMatch(/^log:.*\.bin$/);
+    const stagedGif = String(await callTool('qq2_draft', { to: `group:${GROUP}`, image: origHandle }));
+    expect(stagedGif).toContain(`will send image: ${origHandle}`);
+    const sentGif = String(await callTool('qq2_confirm', { decision: 'send' }));
+    expect(sentGif).toContain('[桥确认');
+    const sentImgSeg = (mock.outbox.at(-1)?.params.message as Array<{ type: string; data?: { file?: string } }>)
+      .find((s) => s.type === 'image');
+    expect(sentImgSeg?.data?.file).toBe(`base64://${animatedGif().toString('base64')}`);
 
     emit(2);
     await waitUntil(() => events().length === 2);
@@ -483,9 +658,13 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     expect(previews).toHaveLength(1);
     expect(readFileSync(join(store, previews[0]!))).toEqual(Buffer.from(blob!.bytes!));
     const retrieved = await callTool('qq2_get_image', { image_id: 'IMG-2' }) as Record<string, unknown>;
+    expect(blobsOf(retrieved)).toHaveLength(2);
     expect(blobsOf(retrieved)[0]?.mime).toBe('image/png');
     expect(Buffer.from(blobsOf(retrieved)[0]!.bytes!)).toEqual(Buffer.from(blob!.bytes!));
+    expect(blobsOf(retrieved)[1]?.mime).toBe('application/octet-stream');
+    expect(Buffer.from(blobsOf(retrieved)[1]!.bytes!)).toEqual(animatedGif());
     const original = await callTool('qq2_get_image', { image_id: 'IMG-2', original: true }) as Record<string, unknown>;
+    expect(blobsOf(original)).toHaveLength(1);
     expect(blobsOf(original)[0]?.mime).toBe('image/gif');
     expect(Buffer.from(blobsOf(original)[0]!.bytes!)).toEqual(animatedGif());
 
@@ -716,7 +895,10 @@ describe('按编号取回旧图(真回路:真的从盘上读那份字节)', () =
     const rebuilt = readFileSync(join(store, preview!));
     expect(outcome).toMatchObject({
       text: expect.stringContaining('original=true'),
-      blobs: [{ mime: 'image/png', bytes: rebuilt }],
+      blobs: [
+        { mime: 'image/png', bytes: rebuilt },
+        { mime: 'application/octet-stream', name: 'IMG-1.gif', bytes: new Uint8Array(animatedGif()) },
+      ],
     });
     expect(rebuilt).toEqual(Buffer.from(blobsOf(lastMessage())[0]!.bytes!));
   });

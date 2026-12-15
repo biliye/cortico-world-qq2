@@ -42,10 +42,17 @@ export class MockNapCat {
   transcribeVoice?: (messageId: unknown) => Promise<MockTranscription> | MockTranscription;
   /** 测试回执延迟：消息已收下，但暂不返回 echo。 */
   holdSendReplies = false;
+  /** 测试身份初始化慢/挂起：暂不回复 get_login_info。 */
+  holdLoginInfo = false;
   private heldSendReplies: Array<() => void> = [];
+  private heldLoginReplies: Array<() => void> = [];
 
   releaseSendReplies(): void {
     for (const reply of this.heldSendReplies.splice(0)) reply();
+  }
+
+  releaseLoginInfo(): void {
+    for (const reply of this.heldLoginReplies.splice(0)) reply();
   }
 
   private server?: WebSocketServer;
@@ -133,7 +140,11 @@ export class MockNapCat {
 
     switch (action) {
       case 'get_login_info':
-        ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname });
+        if (this.holdLoginInfo) {
+          this.heldLoginReplies.push(() => ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname }));
+        } else {
+          ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname });
+        }
         return;
       case 'get_group_info':
         ok({
@@ -264,6 +275,7 @@ export class MockNapCat {
       post_type: 'message',
       message_type: 'group',
       sub_type: 'normal',
+      self_id: this.opts.selfId,
       group_id: args.group_id ?? this.opts.groupId,
       user_id: args.user_id,
       message_id,
@@ -290,6 +302,7 @@ export class MockNapCat {
       post_type: 'message',
       message_type: 'private',
       sub_type: 'friend',
+      self_id: this.opts.selfId,
       user_id: args.user_id,
       message_id,
       time: Math.floor(Date.now() / 1000),
@@ -360,18 +373,20 @@ export class MockNapCat {
     });
   }
 
-  /** 推群戳一戳通知(NapCat: notify/poke) */
+  /** 推群或私聊戳一戳通知(notify/poke)；传 group_id=null 为私聊戳一戳 */
   emitPoke(args: {
     user_id: number;
     target_id: number;
-    group_id?: number;
+    group_id?: number | null;
     rawInfo?: Array<Record<string, unknown>>;
   }): void {
+    const groupId = args.group_id === null ? undefined : (args.group_id ?? this.opts.groupId);
     this.emitRaw({
       post_type: 'notice',
       notice_type: 'notify',
       sub_type: 'poke',
-      group_id: args.group_id ?? this.opts.groupId,
+      self_id: this.opts.selfId,
+      ...(groupId !== undefined ? { group_id: groupId } : {}),
       user_id: args.user_id,
       target_id: args.target_id,
       raw_info: args.rawInfo,
