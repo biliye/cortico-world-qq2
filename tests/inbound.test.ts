@@ -15,6 +15,7 @@ import { LogBlobStore } from 'cortico/core/blobs.ts';
 import type { EventEnvelope, PushOptions, WorldHost } from 'cortico/core/types.ts';
 import { ASR_DEFAULTS, FILES_DEFAULTS, type QQAsrConfig, type QQFilesConfig } from '../src/config.ts';
 import { FileLibrary, formatBytes, renderFileText, sniffText } from '../src/files.ts';
+import { listenForFetch } from './helpers/http-server.ts';
 import { MockNapCat } from './helpers/mock-napcat.ts';
 import { QQ2World } from '../src/world.ts';
 
@@ -349,9 +350,7 @@ async function serveFiles(table: Record<string, string>): Promise<{ url: (n: str
     res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(buf.byteLength) });
     res.end(buf);
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address();
-  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const port = await listenForFetch(server);
   return { url: (n: string) => `http://127.0.0.1:${port}/${n}`, server };
 }
 

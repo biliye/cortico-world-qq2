@@ -416,8 +416,7 @@ export interface QQConfigSection {
 }
 
 /**
- * 群聊模式这一组。**只有压缩挡有旋钮**:攒批/专注/睡眠三挡没有参数,
- * 而「哪一挡」由她自己切(`qq2_mode`),不在控制台给开关。
+ * 群聊模式这一组：在控制台可直接切模式或调压缩窗口，改动立即生效。
  */
 export const QQ_MODE_CONFIG_GROUP: ConfigGroup = {
   id: 'world:qq2:mode',
@@ -425,8 +424,15 @@ export const QQ_MODE_CONFIG_GROUP: ConfigGroup = {
   schema: {
     type: 'object',
     title: 'QQ · 群聊模式',
-    description: '压缩挡的一个窗口有多长;被@ 与私聊不受影响,仍立刻叫醒。',
+    description: '控制群聊消息如何投递；私聊以及被@、引用回复她、戳她时不受影响，仍立刻叫醒。',
     properties: {
+      'worlds.qq2.mode': {
+        type: 'string',
+        title: '群聊模式',
+        enum: ['batch', 'digest', 'sleep'],
+        'x-hot': true,
+        description: 'batch=攒批（短合批，被@、引用回复她或戳她立刻唤醒）；digest=压缩（按周期折成摘要）；sleep=睡眠（仅记录，被@、引用回复她或戳她仍唤醒）。',
+      },
       'worlds.qq2.digest.minutes': {
         type: 'integer',
         title: '压缩窗口',
@@ -436,7 +442,7 @@ export const QQ_MODE_CONFIG_GROUP: ConfigGroup = {
         'x-suffix': '分钟',
         'x-hot': true,
         description: '群里的消息先攒着,满这么久折成一份摘要给她一次(摘要里每条只留开头,细节用'
-          + ' qq2_read_history 翻)。被@ 与私聊仍立刻叫醒。这一窗没有新的群消息就不发摘要。'
+          + ' qq2_read_history 翻)。被@、引用回复她、戳她与私聊仍立刻叫醒。这一窗没有新的群消息就不发摘要。'
           + '改完在**下一个窗口**生效;她自己也能用 qq2_mode(mode="digest", minutes=…) 改。',
       },
     },

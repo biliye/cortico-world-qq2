@@ -12,6 +12,7 @@ export {
   QQ_MODES,
   convOf,
   isQQMode,
+  normalizeQQMode,
   planDelivery,
   type Conv,
   type DeliveryPlan,

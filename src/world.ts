@@ -28,7 +28,7 @@ import type {
   ToolOutcome,
   BlobInput,
 } from 'cortico/core/types.ts';
-import { DEFAULT_MODE, MENTION_META_KEY, MODE_LABEL, MODE_RECEIPT, QQ_MODES, convOf, isQQMode, planDelivery, type QQMode } from './modes.ts';
+import { DEFAULT_MODE, MENTION_META_KEY, MODE_LABEL, MODE_RECEIPT, QQ_MODES, convOf, normalizeQQMode, planDelivery, type QQMode } from './modes.ts';
 import { DigestLedger, renderDigest } from './digest.ts';
 import { splitForSending } from './split.ts';
 import { ImageLibrary, type PrecheckResult } from './images.ts';
@@ -60,6 +60,7 @@ import {
   makeImagePolicy,
   parseJsonCard,
   renderIncoming,
+  renderJsonCardText,
   renderSegmentsPlain,
   type ImageRenderPolicy,
   type JsonCardRenderPolicy,
@@ -139,13 +140,13 @@ export function enabledRosterIds(entries: QQRosterEntry[]): number[] {
 const MODE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq2_mode',
   description:
-    'Choose how group-chat QQ messages reach you. "batch": hold group messages and hand them over as one batch '
-    + 'once the room goes quiet; a direct @mention still comes through at once (the default). '
-    + '"focus": hand over every group message immediately — use it while you want to answer without waiting. '
+    'Choose how group-chat QQ messages reach you. "batch": hold group messages briefly and hand them over as one batch '
+    + 'once the room goes quiet; a direct @mention, quote-reply to your message, or poke to you still wakes you at once (the default). '
     + '"digest": keep group messages in a window and hand over one compact summary per window (default 10 minutes); '
-    + 'a direct @mention still wakes you at once. '
+    + 'a direct @mention, quote-reply to you, or poke to you still wakes you at once. '
     + '"sleep": keep recording group messages but stop waking you, and do not pile them up for later; read them '
-    + 'back with qq2_read_history when you want. Group chats only: private messages are unaffected either way. '
+    + 'back with qq2_read_history when you want; a direct @mention, quote-reply to you, or poke to you still wakes you at once. '
+    + 'Group chats only: private messages are unaffected either way. '
     + 'The setting is written back to config and survives a restart.',
   tags: ['act'],
   parameters: {
@@ -155,7 +156,7 @@ const MODE_DECL: Omit<ToolDef, 'handler'> = {
       mode: {
         type: 'string',
         enum: [...QQ_MODES],
-        description: 'batch=攒批(默认)、focus=专注、digest=压缩、sleep=睡眠。',
+        description: 'batch=攒批(默认)、digest=压缩、sleep=睡眠。',
       },
       minutes: {
         type: 'number',
@@ -304,10 +305,10 @@ const GET_IMAGE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq2_get_image',
   description:
     'Bring back a QQ image by its IMG-N id, using the local copy when available. '
-    + 'GIFs return a nine-frame PNG preview when possible. Set original=true for the original GIF bytes. '
-    + 'The image comes back as an ordinary attachment with a fresh log: handle. '
-    + 'If you want to keep it, save_blob it: this only puts the picture back within reach, and an '
-    + 'attachment you do not save is out of reach again once this leaves your context.',
+    + 'For GIFs, returns both a nine-frame PNG preview (to inspect frames) and a binary log: handle for the original GIF '
+    + '(use that original handle with save_blob or qq2_draft; do not save the nine-frame PNG). '
+    + 'Set original=true to attach the original GIF directly as image/gif. '
+    + 'If you want to keep an image, save_blob it: an attachment you do not save is out of reach again once this leaves your context.',
   tags: ['read'],
   parameters: {
     type: 'object',
@@ -317,7 +318,7 @@ const GET_IMAGE_DECL: Omit<ToolDef, 'handler'> = {
         type: 'string',
         description: 'Image id from a "[图片 IMG-N …]" line, e.g. IMG-3 (img3 and 3 work too).',
       },
-      original: { type: 'boolean', description: 'Return the original GIF instead of the PNG preview.' },
+      original: { type: 'boolean', description: 'Attach the original GIF directly as image/gif instead of the PNG preview.' },
     },
     required: ['image_id'],
   },
@@ -422,6 +423,28 @@ export const QQ2_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
 
 /** `host.pushEvent` 的入参;包装器只改 opts,不动事件本身。 */
 type PushedEvent = Parameters<WorldHost['pushEvent']>[0];
+type PushFollowUp = (event: Pick<PushedEvent, 'type' | 'text' | 'meta' | 'blobs'>) => ReturnType<WorldHost['pushEvent']>;
+
+interface WakeState {
+  mentioned: boolean;
+  archiveOnly: boolean;
+  digestWindow?: { discarded: boolean };
+}
+
+/** 断线期间保留的身份快照仅供提示词使用，发送回录只认本次连接。 */
+function confirmedSender(driver: OneBotDriver) {
+  const selfId = driver.confirmedSelfId;
+  const nickname = driver.identityFresh && driver.identity?.selfId === selfId
+    ? driver.identity?.nickname : undefined;
+  return {
+    selfId,
+    senderKey: selfId === undefined ? 'self' : String(selfId),
+    meta: {
+      ...(selfId !== undefined ? { user_id: selfId } : {}),
+      ...(nickname !== undefined ? { sender_name: nickname } : {}),
+    },
+  };
+}
 
 /**
  * 包装器在「压缩挡」里要回调 World 的那一下:把这条并进窗口账本。
@@ -459,8 +482,7 @@ export function modeAwareHost(real: WorldHost, modeOf: () => QQMode, hooks: Mode
             if (plan.accumulate && conv) hooks.onAccumulate?.(event, conv);
             return target.pushEvent(event, { deliver: false });
           }
-          // 专注要把调用方给的 debounce 也换成 flush,所以这里是「plan 覆盖 trigger」而不是
-          // 「options 优先」;`PushOptions` 只有 deliver 与 trigger 两项,换掉 trigger 不丢别的。
+          // 群里点名时，即使调用方请求 debounce，也要按投递策略立即唤醒。
           if (plan.trigger) return target.pushEvent(event, { trigger: plan.trigger });
           return target.pushEvent(event, options);
         };
@@ -482,6 +504,8 @@ interface QQWorldConfig {
   token: string;
   /** 群聊模式初值;缺省用 DEFAULT_MODE(攒批) */
   mode?: QQMode;
+  /** 共享的活跃配置对象(控制台热改 `worlds.qq2.mode` 时原地写入这里) */
+  liveConfig?: { mode?: unknown };
   /** 压缩挡的窗口长度;按引用读,控制台改完下一个窗口生效 */
   digest?: QQDigestConfig;
   /** 发送拆句旋钮(按引用传,热生效);缺省用 SPLIT_DEFAULTS */
@@ -507,6 +531,7 @@ interface QQWorldConfig {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   apiTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
 }
 
 /**
@@ -593,14 +618,17 @@ export class QQ2World implements World {
   private host?: WorldHost;
   private driver?: OneBotDriver;
   private log: Logger = nullLogger();
-  private imagePolicy: ImageRenderPolicy = () => '[图片]';
 
-  /** 群聊模式(运行态副本;初值来自配置,她切换时经 setMode 写回) */
+  /** 群聊模式(运行态副本;初值来自配置,她切换或控制台修改时同步) */
   private mode: QQMode;
+  private readonly liveConfig?: { mode?: unknown };
   private readonly setModeSink?: (mode: QQMode) => void;
 
   /** 压缩挡的账本与计时器:只在 digest 挡里攒东西,到点结一次账。 */
   private readonly digest = new DigestLedger();
+  // 补发保留所属窗口的标记。待查引用还没入账，定时结算不能提前释放它们。
+  private digestWindow = { discarded: false };
+  private pendingDigest = { discarded: false };
   private digestTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly setDigestMinutesSink?: (minutes: number) => void;
 
@@ -633,10 +661,14 @@ export class QQ2World implements World {
   private watchedPrivates: Set<number>;
 
   /**
-   * 已记录的 QQ 消息:平台 message_id → 所在会话与时间(内存索引,启动时从store重建)。
+   * 已记录的 QQ 消息:平台 message_id → 所在会话、时间与实际作者 QQ 号(内存索引,启动时从store重建)。
    * QQ 消息身份即平台自身的 message_id,不使用 core 事件游标。
    */
-  private knownMessages = new Map<string, { conv: Conv; ts: string }>();
+  private knownMessages = new Map<string, { conv: Conv; ts: string; senderId?: string }>();
+  /** 本次连接在拿到已确认账号前发出的消息号（message_id -> connectionSeq），确认账号后回填作者，跨连接自动失效 */
+  private pendingSelfSentIds = new Map<string, number>();
+  /** 近期已撤回的消息集合（`${conv.kind}:${conv.id}:${mid}`），避免慢 get_msg 返回后把已撤回的问题再拿去唤醒 */
+  private recalledMessages = new Set<string>();
   /** QQ号 → 最近见到的显示名(撤回/入退群/私聊寻址渲染用;同样从store重建) */
   private nameByUserId = new Map<string, string>();
 
@@ -650,10 +682,9 @@ export class QQ2World implements World {
   private cachedDynamicContext?: string;
 
   /**
-   * 消息处理串行链:所有消息严格按到达顺序处理。图片去重预判(precheckDup)
-   * 是每条消息内部的异步等待点,不排队会导致连续到达的消息乱序落库。
+   * 按会话隔离的消息串行链:同一会话内的消息严格保序，不同群聊/私聊互不阻塞。
    */
-  private msgChain: Promise<void> = Promise.resolve();
+  private convChains = new Map<string, Promise<void>>();
 
   constructor(cfg: QQWorldConfig, deps?: QQWorldDeps) {
     this.cfg = cfg;
@@ -664,7 +695,8 @@ export class QQ2World implements World {
     this.say = deps?.say;
     this.setModeSink = deps?.setMode;
     this.setDigestMinutesSink = deps?.setDigestMinutes;
-    this.mode = isQQMode(cfg.mode) ? cfg.mode : DEFAULT_MODE;
+    this.liveConfig = cfg.liveConfig;
+    this.mode = normalizeQQMode(cfg.mode ?? cfg.liveConfig?.mode) ?? DEFAULT_MODE;
     this.watchedGroups = new Set(cfg.groups);
     this.watchedPrivates = new Set(cfg.privates);
     this.attachImages = cfg.attachImages;
@@ -721,8 +753,15 @@ export class QQ2World implements World {
   private readonly gate?: QQGatePanelDeps;
   private readonly voiceCredential?: QQWorldDeps['voiceCredential'];
 
-  /** 当前群聊模式(控制台徽标与环境提示词读它)。 */
+  /** 当前群聊模式(支持控制台原地热改 worlds.qq2.mode)。 */
   currentMode(): QQMode {
+    const live = normalizeQQMode(this.liveConfig?.mode);
+    if (live && live !== this.mode) {
+      const before = this.mode;
+      this.mode = live;
+      this.onModeLeft(before, live);
+      this.log.info('群聊模式已由配置热更新', { from: before, to: live });
+    }
     return this.mode;
   }
 
@@ -732,20 +771,33 @@ export class QQ2World implements World {
    * 走模式判断,而她的回执已经把这件事说给他听了。
    *
    * 离开压缩挡时,已经攒下的那一窗要有个去处:
-   * - 切到攒批/专注 → 当场结一次账(这些消息本来就该到她手上只是晚了一点);
+   * - 切到攒批 → 当场结一次账(这些消息本来就该到她手上只是晚了一点);
    * - 切到睡眠 → 直接丢掉账本,不叫醒她(睡就是不听;原始事件仍在事件库里)。
    */
   setMode(mode: QQMode): QQMode {
-    const before = this.mode;
+    const before = this.currentMode();
     this.mode = mode;
+    if (this.liveConfig) this.liveConfig.mode = mode;
     this.setModeSink?.(mode);
-    if (before === 'digest' && mode !== 'digest') {
-      this.clearDigestTimer();
-      if (mode === 'sleep') this.digest.reset();
-      else void this.settleDigest('debounce');
-    }
+    this.onModeLeft(before, mode);
     this.log.info('群聊模式已切换', { from: before, to: mode });
     return mode;
+  }
+
+  private onModeLeft(before: QQMode, next: QQMode): void {
+    if (before === 'digest' && next !== 'digest') {
+      this.clearDigestTimer();
+      if (next === 'sleep') this.discardDigest();
+      else void this.settleDigest('debounce');
+    }
+  }
+
+  private discardDigest(): void {
+    this.digestWindow.discarded = true;
+    this.pendingDigest.discarded = true;
+    this.digestWindow = { discarded: false };
+    this.pendingDigest = { discarded: false };
+    this.digest.reset();
   }
 
   /** 当前压缩窗口的分钟数:读配置(控制台与她自己的工具改的是同一处),缺省 10。 */
@@ -757,12 +809,15 @@ export class QQ2World implements World {
 
   /**
    * 改压缩周期(保留一位小数),写回配置。
-   * **写的是活对象 `cfg.digest`**:装配层的 `persist` 深合并进同一段,于是控制台之后
-   * 再改一次仍然算数(两边共用一处真源,不会出现「她调过以后控制台就改不动了」)。
+   * **原地改写活对象 `cfg.digest.minutes`**（不替换对象引用）:控制台之后再改仍然热生效。
    */
   setDigestMinutes(minutes: number): number {
     const value = Math.round(Math.min(1440, Math.max(0.1, Number(minutes))) * 10) / 10;
-    this.cfg.digest = { ...(this.cfg.digest ?? DIGEST_DEFAULTS), minutes: value };
+    if (this.cfg.digest) {
+      this.cfg.digest.minutes = value;
+    } else {
+      this.cfg.digest = { ...DIGEST_DEFAULTS, minutes: value };
+    }
     this.setDigestMinutesSink?.(value);
     // 窗口已经在跑时就按新长度重排;没在跑就什么也不做(等第一条群事件再开窗)。
     this.armDigestTimer();
@@ -776,14 +831,14 @@ export class QQ2World implements World {
    * 算起,满 N 分钟就结;这样热闹的群也不会一直结不了账。
    */
   private accumulateDigest(event: PushedEvent, conv: Conv): void {
-    if (this.mode !== 'digest') return;
+    if (this.currentMode() !== 'digest') return;
     this.digest.push(event, conv);
     this.armDigestTimer();
   }
 
   /** 窗口到点(或已过期)就排一个零延迟的结账;没有攒东西就不排。 */
   private armDigestTimer(): void {
-    if (this.mode !== 'digest' || this.digest.empty) return;
+    if (this.currentMode() !== 'digest' || this.digest.empty) return;
     const due = this.digest.startedAtMs + Math.max(1, Math.round(this.currentDigestMinutes() * 60_000));
     if (this.digestTimer) clearTimeout(this.digestTimer);
     this.digestTimer = setTimeout(() => {
@@ -807,12 +862,13 @@ export class QQ2World implements World {
    */
   private async settleDigest(trigger: 'flush' | 'debounce' = 'flush'): Promise<void> {
     this.clearDigestTimer();
-    if (this.mode === 'sleep') {
-      this.digest.reset();
+    if (this.currentMode() === 'sleep') {
+      this.discardDigest();
       return;
     }
     const snapshot = this.digest.take();
     if (!snapshot.entries.length) return;
+    this.digestWindow = { discarded: false };
     const host = this.host;
     if (!host) return;
     const text = renderDigest(snapshot.entries, {
@@ -978,9 +1034,10 @@ export class QQ2World implements World {
   envPromptVars(): Record<string, string> {
     const idn = this.driver?.identity;
     const minutes = this.currentDigestMinutes();
-    const mode = this.mode === 'digest'
+    const curMode = this.currentMode();
+    const mode = curMode === 'digest'
       ? `${MODE_LABEL.digest}(digest, 每 ${minutes} 分钟一份摘要)`
-      : `${MODE_LABEL[this.mode]}(${this.mode})`;
+      : `${MODE_LABEL[curMode]}(${curMode})`;
     const delimiter = sendSplitDelimiter(this.cfg.split);
     const split = this.cfg.split?.enabled === false
       ? '自动拆句已关闭，草稿会整段发出。'
@@ -1033,6 +1090,7 @@ export class QQ2World implements World {
    */
   webUi(): WorldWebUiDecl {
     const conn = this.getConnection();
+    const curMode = this.currentMode();
     return {
       // 两条链路各一颗:协议端连着没有、监听名单空不空。
       //
@@ -1067,11 +1125,11 @@ export class QQ2World implements World {
         { label: '监听', value: `群 ${conn.groups.length} · 私聊 ${conn.privates.length}` },
         {
           label: '群聊模式',
-          value: this.mode === 'digest'
+          value: curMode === 'digest'
             ? `${MODE_LABEL.digest}(digest, ${this.currentDigestMinutes()} 分钟)`
-            : `${MODE_LABEL[this.mode]}(${this.mode})`,
+            : `${MODE_LABEL[curMode]}(${curMode})`,
           // 睡眠时这颗灯按灰画:不是故障,是它此刻本来就不该看群。
-          ...(this.mode === 'sleep' ? { tone: 'off' as const } : {}),
+          ...(curMode === 'sleep' ? { tone: 'off' as const } : {}),
         },
         ...(this.images ? [{ label: '取图', value: `${this.images.imageCount()} 张` }] : []),
         {
@@ -1090,7 +1148,7 @@ export class QQ2World implements World {
       ],
       // 局部 id 与 src/webui/client.ts 的面板注册对应。
       panels: [
-        { id: 'gate', title: '接入门', description: '接入开关、连接状态与 NapCat 地址。' },
+        { id: 'gate', title: '接入门', description: '接入开关、连接状态与协议端地址。' },
         { id: 'voice', title: '语音', getMethods: ['state'] },
         { id: 'roster', title: '监听名单', description: '监听哪些群、哪些私聊;改动热生效。' },
         { id: 'events', title: '事件', description: '事件库里 source=qq 的历史,按会话翻。' },
@@ -1115,11 +1173,15 @@ export class QQ2World implements World {
             },
             {
               name: 'qq.mode',
-              description: '当前群聊模式,形如「攒批(batch)」;用 qq2_mode 切换。',
+              description: '当前群聊模式,形如「攒批(batch)」;用 qq2_mode 或控制台切换。',
             },
             {
               name: 'qq.digest',
-              description: '压缩挡的窗口长度(分钟)。攒批/专注/睡眠挡下这个值不影响任何行为。',
+              description: '压缩挡的窗口长度(分钟)。攒批/睡眠挡下这个值不影响任何行为。',
+            },
+            {
+              name: 'qq.split',
+              description: '当前文字分条发送的拆句规则说明。',
             },
           ],
         },
@@ -1356,12 +1418,12 @@ export class QQ2World implements World {
   async start(host: WorldHost): Promise<void> {
     // 一切推送都从这层走:群事件按当前模式决定投递还是仅落库(见 modeAwareHost)。
     // 其余 host 成员(store / log / modelFacts / drainPendingEvents…)也经包装透传。
-    this.host = modeAwareHost(host, () => this.mode, {
+    this.host = modeAwareHost(host, () => this.currentMode(), {
       onAccumulate: (event, conv) => this.accumulateDigest(event, conv),
     });
     this.log = host.log;
-    // 主模型支持 image/png 或 World 配置了视觉模型时启用取图。
-    this.imagePolicy = makeImagePolicy(!!this.vision || host.modelFacts.accepts('image/png'));
+    this.images?.setLogger(this.log.child('images'));
+    this.files?.setLogger(this.log.child('files'));
     // 外挂视觉的用量自愿上报进 core 的成本账(不报就在成本页看不到)
     this.vision?.setUsageSink((usage, model) =>
       host.reportUsage(usage, { model, label: 'QQ2World·辅助视觉' }),
@@ -1376,21 +1438,72 @@ export class QQ2World implements World {
       reconnectBaseMs: this.cfg.reconnectBaseMs,
       reconnectMaxMs: this.cfg.reconnectMaxMs,
       apiTimeoutMs: this.cfg.apiTimeoutMs,
+      heartbeatIntervalMs: this.cfg.heartbeatIntervalMs,
     });
     this.driver = driver;
     driver.onEvent((ev) => this.handleEvent(ev));
     driver.onReady(() => {
+      const confirmed = driver.confirmedSelfId;
+      if (confirmed !== undefined) this.backfillPendingSelfSentIds(confirmed);
       this.envPromptVars(); // 为副作用调用:趁 identity 在,把群名快照存进缓存
       this.log.info('身份就绪', { context: this.cachedDynamicContext });
     });
     await driver.start();
   }
 
+  /** 动态查询当前端点识图能力（换模型端点时热生效，不再在启动期冻死）。 */
+  private currentImagePolicy(): ImageRenderPolicy {
+    return makeImagePolicy(!!this.vision || (this.host?.modelFacts.accepts('image/png') ?? false));
+  }
+
+  /** 判定当前事件所属账号：优先使用事件自带的 self_id，缺失时再回落到当前连接已确认的账号（绝不复用旧连接缓存）。 */
+  private resolveSelfId(ev?: { self_id?: unknown } | Record<string, unknown>): number {
+    const raw = ev && 'self_id' in ev ? ev.self_id : undefined;
+    const fromEvent = Number(raw);
+    if (Number.isFinite(fromEvent) && fromEvent > 0) return fromEvent;
+    const confirmed = this.driver?.confirmedSelfId;
+    if (typeof confirmed === 'number' && Number.isFinite(confirmed) && confirmed > 0) {
+      return confirmed;
+    }
+    return -1;
+  }
+
+  /** 将本次连接尚未拿到账号时发出的消息回填实际作者，同时清理旧连接残留项。 */
+  private backfillPendingSelfSentIds(selfId: number): void {
+    const driver = this.driver;
+    if (!driver || !Number.isFinite(selfId) || selfId <= 0) return;
+    const seq = driver.connectionSeq;
+    for (const [mid, sentSeq] of this.pendingSelfSentIds) {
+      if (sentSeq === seq) {
+        const known = this.knownMessages.get(mid);
+        if (known && !known.senderId) known.senderId = String(selfId);
+      }
+      this.pendingSelfSentIds.delete(mid);
+    }
+  }
+
+  private recallKey(conv: Conv, messageId: number | string): string {
+    return `${conv.kind}:${conv.id}:${String(messageId)}`;
+  }
+
+  private markRecalled(conv: Conv, messageId: number | string): void {
+    const key = this.recallKey(conv, messageId);
+    this.recalledMessages.add(key);
+    if (this.recalledMessages.size > 500) {
+      const oldest = this.recalledMessages.values().next().value;
+      if (oldest !== undefined) this.recalledMessages.delete(oldest);
+    }
+  }
+
+  private isRecalled(conv: Conv, messageId: number | string): boolean {
+    return this.recalledMessages.has(this.recallKey(conv, messageId));
+  }
+
   async stop(): Promise<void> {
     // 停之前把压缩窗口的计时器撤掉:进程退出时欠着的一个 setTimeout 会把结账推迟到
     // 下一次启动之后,而那时账本已经空了 —— 留着只会是噪音。
     this.clearDigestTimer();
-    this.digest.reset();
+    this.discardDigest();
     await this.driver?.stop();
   }
 
@@ -1441,8 +1554,15 @@ export class QQ2World implements World {
     }
 
     if (ev.post_type === 'notice') {
-      // 群通知仅处理监听中的群;私聊/名单外一律丢弃
-      if (ev.group_id === undefined || !this.watchedGroups.has(Number(ev.group_id))) return;
+      if (ev.group_id === undefined) {
+        // 私聊戳一戳：监听名单内的私聊对象戳过来也收
+        if (ev.notice_type === 'notify' && ev.sub_type === 'poke' && ev.user_id !== undefined) {
+          const uid = Number(ev.user_id);
+          if (this.watchedPrivates.has(uid)) this.handlePoke(ev, { kind: 'private', id: uid });
+        }
+        return;
+      }
+      if (!this.watchedGroups.has(Number(ev.group_id))) return;
       const gid = Number(ev.group_id);
       switch (ev.notice_type) {
         case 'group_recall':
@@ -1458,7 +1578,7 @@ export class QQ2World implements World {
           this.handleEmojiLike(ev, gid);
           return;
         case 'notify':
-          if (ev.sub_type === 'poke') this.handlePoke(ev, gid);
+          if (ev.sub_type === 'poke') this.handlePoke(ev, { kind: 'group', id: gid });
           return;
         default:
           return;
@@ -1468,22 +1588,33 @@ export class QQ2World implements World {
   }
 
   /**
-   * 入队一条消息:严格按到达顺序处理(见msgChain字段注释)。单条消息内部
-   * 出错不冲垮后续消息——记录日志,链继续往下走。
+   * 按会话入队消息:同一会话内保序，不同群聊与私聊并行处理，互不排队。
+   * 单条消息内部出错不冲垮后续消息——记录日志,链继续往下走。
    */
   private enqueueMessage(msg: OneBotGroupMessage, conv: Conv): void {
-    this.msgChain = this.msgChain.then(() => this.handleMessage(msg, conv)).catch((e) => {
-      this.log.error('消息处理异常', { err: String(e) });
+    // 睡眠时收到的普通群消息不能因排队或下载期间切换模式而补投。
+    const arrivedAsleep = conv.kind === 'group' && this.currentMode() === 'sleep';
+    const key = `${conv.kind}:${conv.id}`;
+    const prev = this.convChains.get(key) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.handleMessage(msg, conv, arrivedAsleep))
+      .catch((e) => {
+        this.log.error('消息处理异常', { err: String(e), conv });
+      });
+    this.convChains.set(key, next);
+    void next.finally(() => {
+      if (this.convChains.get(key) === next) this.convChains.delete(key);
     });
   }
 
-  private async handleMessage(msg: OneBotGroupMessage, conv: Conv): Promise<void> {
+  private async handleMessage(msg: OneBotGroupMessage, conv: Conv, arrivedAsleep: boolean): Promise<void> {
     const host = this.host!;
     const idn = this.driver?.identity;
-    const selfId = idn?.selfId ?? -1;
+    const selfId = this.resolveSelfId(msg);
+    if (selfId > 0) this.backfillPendingSelfSentIds(selfId);
 
     // 自己账号的回声消息丢弃(自己说的话由 confirm(send) 回录 qq.self)
-    if (Number(msg.user_id) === selfId) return;
+    if (selfId > 0 && Number(msg.user_id) === selfId) return;
 
     const senderKey = String(msg.user_id);
     const displayName = msg.sender?.card || msg.sender?.nickname || senderKey;
@@ -1555,14 +1686,14 @@ export class QQ2World implements World {
         const it = cardItems[cIdx];
         const early = cardPrecheck[cIdx];
         cIdx++;
-        const promptText = it.prompt ? `[分享:${it.prompt}]` : '[json]';
-        if (!it.id) return promptText;
+        const cardText = renderJsonCardText(it);
+        if (!it.id) return cardText;
         collected.push({ id: it.id, url: it.previewUrl! });
         earlyResolved.push(early);
-        if (early) return `${promptText} ${this.inlineVisionText(it.id, '', early.meta, '封面')}`;
+        if (early) return `${cardText} ${this.inlineVisionText(it.id, '', early.meta, '封面')}`;
         return passive
-          ? `${promptText} [封面 ${it.id} 正在载入VLM理解中...]`
-          : `${promptText} [封面 ${it.id}]`;
+          ? `${cardText} [封面 ${it.id} 正在载入VLM理解中...]`
+          : `${cardText} [封面 ${it.id}]`;
       };
     } else if (this.images) {
       // 取图库那条路(不开辅助视觉:下载、落盘、按原图 SHA-256 查重)。
@@ -1592,31 +1723,38 @@ export class QQ2World implements World {
         if (attachAllowed && done.preview) return withNote(done.text, GIF_PREVIEW_NOTE);
         return !attachAllowed && newAndOk ? withNote(done.text, attachOffNote(it.id)) : done.text;
       };
-      // 分享卡片的封面**不取**:那是链接预览图,不是她要看的东西,不值得占流量与上下文。
-      renderJsonCard = (info) =>
-        !info.prompt
-          ? '[json]'
-          : info.previewUrl
-            ? `[分享:${info.prompt}]`
-            : `[分享:${info.prompt}]`;
+      // 分享卡片的封面**不取**:那是链接预览图,但保留卡片里的来源/标题/链接。
+      renderJsonCard = (info) => renderJsonCardText(info);
     } else {
-      renderImage = this.imagePolicy;
-      renderJsonCard = (info) =>
-        !info.prompt
-          ? '[json]'
-          : info.previewUrl
-            ? `[分享:${info.prompt}] ${this.imagePolicy({ url: info.previewUrl })}`
-            : `[分享:${info.prompt}]`;
+      const policy = this.currentImagePolicy();
+      renderImage = policy;
+      renderJsonCard = (info) => {
+        const cardText = renderJsonCardText(info);
+        return info.previewUrl ? `${cardText} ${policy({ url: info.previewUrl })}` : cardText;
+      };
     }
 
+    const activeIdn = idn && idn.selfId === selfId ? idn : undefined;
     const selfName =
       conv.kind === 'group'
-        ? idn?.groups.get(conv.id)?.card || idn?.nickname || '你'
-        : idn?.nickname || '你';
+        ? activeIdn?.groups.get(conv.id)?.card || activeIdn?.nickname || '你'
+        : activeIdn?.nickname || '你';
+
+    const replySeg = (msg.message ?? []).find((s) => s.type === 'reply');
+    const uncapturedReplyId = replySeg ? String(replySeg.data?.id ?? '').trim() : '';
+    const knownReply = uncapturedReplyId ? this.knownMessages.get(uncapturedReplyId) : undefined;
+    const knownReplyInConv = !!knownReply && sameConversation(knownReply.conv, conv);
+    const isUncapturedReply = !!uncapturedReplyId && !knownReply;
+    // 若消息已在记录里但缺少作者 QQ 号（如登录后尚未拿到 selfId 时发出并经重启加载），仍通过 get_msg 补判作者。
+    const needAuthorFallback = knownReplyInConv && !knownReply.senderId;
+    const needReplyLookup = isUncapturedReply || needAuthorFallback;
+    const driver = this.driver;
+    const replyLookup = needReplyLookup && driver
+      ? this.fetchUncapturedReply(driver, uncapturedReplyId, selfId)
+      : undefined;
 
     const inbound = await this.prepareInboundFiles(msg, conv);
     const asr = this.cfg.asr ?? ASR_DEFAULTS;
-    const driver = this.driver;
     const recordCount = msg.message?.filter((seg) => seg.type === 'record').length ?? 0;
     const voice = asr.enabled && driver && recordCount > 0
       ? transcribeVoice(driver, msg.message_id, asr.timeoutMs)
@@ -1625,17 +1763,23 @@ export class QQ2World implements World {
     const inlineVoice = voice && recordCount === 1;
     const transcript = inlineVoice ? await withTimeout(voice, (this.cfg.files ?? FILES_DEFAULTS).waitMs) : null;
 
-    const { text, heading, mentionedSelf } = renderIncoming(inbound.patched, {
+    const rendered = renderIncoming(inbound.patched, {
       selfId,
       selfName,
       timezone: this.timezone,
       convLabel: this.convLabel(conv),
       knowsMessage: (mid) => this.knownMessages.has(String(mid)),
+      isSelfMessage: (mid) => {
+        if (selfId <= 0) return false;
+        const known = this.knownMessages.get(String(mid));
+        return !!known && sameConversation(known.conv, conv) && known.senderId === String(selfId);
+      },
       nameOf: (qq) => this.nameByUserId.get(qq),
       renderImage,
       renderJsonCard,
       recordText: inlineVoice ? (transcript ?? '[语音 · 正在转写…]') : undefined,
     });
+    const { text, heading, mentionedSelf } = rendered;
 
     const when =
       typeof msg.time === 'number' ? new Date(msg.time * 1000) : new Date();
@@ -1648,10 +1792,17 @@ export class QQ2World implements World {
         // 重复图与「本群只看文字」都不交字节;编号还在,要看再 qq2_get_image。
         if (!attachAllowed || earlyResolved[i]!.meta.dup_of) continue;
         const got = await this.vision.getDisplayImage(collected[i].id).catch(() => null);
-        if (got) blobs.push(imageAttachment(collected[i].id, got.buffer, got.mime, got.preview));
+        if (got) {
+          blobs.push(imageAttachment(collected[i].id, got.buffer, got.mime, got.preview));
+          if (got.preview) {
+            const orig = await this.vision.getImageBytes(collected[i].id).catch(() => null);
+            if (orig) blobs.push(gifOriginalAttachment(collected[i].id, orig.buffer, this.vision.filename(collected[i].id)));
+          }
+        }
       }
     } else if (this.images) {
       // 取图库里赶在时限内拿到的字节随这条消息一起落库:她因此有句柄,能存进自己的 blobs/。
+      // GIF 会同时附九宫图（给模型看）和原 GIF 二进制句柄（供 save_blob 保存或转发）。
       // 同一份文件已经见过、或这个群关掉了自动看图,就不挂字节。
       for (let i = 0; i < collected.length; i += 1) {
         const done = imageResults[i];
@@ -1659,33 +1810,79 @@ export class QQ2World implements World {
         if (!attachAllowed || done.record.dupOf) continue;
         blobs.push(imageAttachment(collected[i].id, done.preview ?? done.bytes,
           done.preview ? 'image/png' : (done.mime ?? 'image/jpeg'), !!done.preview));
+        if (done.preview) {
+          blobs.push(gifOriginalAttachment(collected[i].id, done.bytes, this.images.filename(collected[i].id)));
+        }
       }
     }
-    // 私聊照常合批;群里被@立即投递
-    const trigger = conv.kind === 'group' && mentionedSelf ? 'flush' as const : 'debounce' as const;
-    // 补发的转写也沿用原消息的直接 @ 标记，交给群聊模式决定是否投递。
+    // 仅群聊可能被压下。待判定的引用暂不进摘要，确认引用自己时再连同正文唤醒。
+    const mode = arrivedAsleep ? 'sleep' : this.currentMode();
+    const plan = planDelivery(mode, conv, { mention: mentionedSelf });
+    const deferredMode = !plan.deliver && replyLookup ? mode : undefined;
+    const recalled = this.isRecalled(conv, msg.message_id);
+    const wakeState: WakeState = {
+      mentioned: conv.kind === 'group' && mentionedSelf && !recalled,
+      archiveOnly: recalled || (!plan.deliver && mode === 'sleep'),
+      digestWindow: plan.accumulate ? (deferredMode ? this.pendingDigest : this.digestWindow) : undefined,
+    };
+    // 私聊照常合批;群里被@或引用回复她时立即投递
+    const trigger = wakeState.mentioned ? 'flush' as const : 'debounce' as const;
     const messageRef = {
       conv,
       message_id: msg.message_id,
-      ...(mentionedSelf ? { [MENTION_META_KEY]: true } : {}),
+      ...(wakeState.mentioned ? { [MENTION_META_KEY]: true } : {}),
+    };
+    const msgEvent: PushedEvent = {
+      type: 'qq.message',
+      ts: nowIso(this.timezone, when),
+      source: EVENT_SOURCE,
+      text,
+      senderKey,
+      meta: {
+        ...messageRef,
+        user_id: msg.user_id,
+        sender_name: displayName,
+      },
+      ...(blobs.length ? { blobs } : {}),
     };
     const env = await host.pushEvent(
-      {
-        type: 'qq.message',
-        ts: nowIso(this.timezone, when),
-        source: EVENT_SOURCE,
-        text,
-        senderKey,
-        meta: {
-          ...messageRef,
-          user_id: msg.user_id,
-          sender_name: displayName,
-        },
-        ...(blobs.length ? { blobs } : {}),
-      },
-      { trigger },
+      msgEvent,
+      wakeState.archiveOnly || deferredMode ? { deliver: false } : { trigger },
     );
-    this.knownMessages.set(String(msg.message_id), { conv, ts: env.ts });
+    this.knownMessages.set(String(msg.message_id), { conv, ts: env.ts, senderId: String(msg.user_id) });
+
+    // 引用回复指向的消息不在索引里或作者未知:不阻塞当前消息链，异步查询原文与原作者。
+    // 若原消息当前被睡眠/压缩压下，返回 replyGate 让已完成的慢补发暂存到归属确定后再投递。
+    const replyGate: Promise<void> = replyLookup
+      ? this.emitUncapturedReply(replyLookup, {
+          rid: uncapturedReplyId,
+          conv,
+          ofMessageId: msg.message_id,
+          triggeringText: text,
+          triggeringBlobs: blobs,
+          deferredMsgEvent: msgEvent,
+          deferredMode,
+          isUncaptured: isUncapturedReply,
+          knownReply: knownReplyInConv ? knownReply : undefined,
+          wakeState,
+        })
+      : Promise.resolve();
+    // 所有补发共用同一判定。撤回可能在原消息投递后、补发完成前到达，优先于点名。
+    const pushFollowUp: PushFollowUp = async (event) => {
+      // 正文按攒批送出后也可能切入睡眠或压缩，此时补发仍要等引用归属明确。
+      const current = this.currentMode();
+      if (deferredMode || (replyLookup && conv.kind === 'group' && !wakeState.mentioned && current !== 'batch')) {
+        await replyGate;
+      }
+      const archiveOnly = wakeState.archiveOnly || wakeState.digestWindow?.discarded || this.isRecalled(conv, msg.message_id);
+      const mention = !archiveOnly && wakeState.mentioned;
+      return host.pushEvent({
+        ...event,
+        ts: nowIso(this.timezone),
+        source: EVENT_SOURCE,
+        meta: { ...event.meta, conv, ...(mention ? { [MENTION_META_KEY]: true } : {}) },
+      }, archiveOnly ? { deliver: false } : mention ? { trigger: 'flush' } : undefined);
+    };
 
     // 图片:回填所属消息号,被动识图(理解闭合后作为qq.vision事件延迟到达)。
     // 已经被上面的去重预判内联进消息本身的图,不用再走这条异步路径。
@@ -1702,14 +1899,22 @@ export class QQ2World implements World {
                 ? visionText
                 : withNote(visionText, attachOffNote(img.id));
             const display = attach ? this.vision!.getDisplayImage(img.id).catch(() => null) : Promise.resolve(null);
-            void display.then((got) => host.pushEvent({
-              type: 'qq.vision',
-              ts: nowIso(this.timezone),
-              source: EVENT_SOURCE,
-              text: got?.preview ? withNote(text, GIF_PREVIEW_NOTE) : text,
-              meta: { ...visionMeta, conv },
-              ...(got ? { blobs: [imageAttachment(img.id, got.buffer, got.mime, got.preview)] } : {}),
-            })).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
+            void display.then(async (got) => {
+              const eventBlobs: BlobInput[] = [];
+              if (got) {
+                eventBlobs.push(imageAttachment(img.id, got.buffer, got.mime, got.preview));
+                if (got.preview) {
+                  const orig = await this.vision!.getImageBytes(img.id).catch(() => null);
+                  if (orig) eventBlobs.push(gifOriginalAttachment(img.id, orig.buffer, this.vision!.filename(img.id)));
+                }
+              }
+              return pushFollowUp({
+                type: 'qq.vision',
+                text: got?.preview ? withNote(text, GIF_PREVIEW_NOTE) : text,
+                meta: visionMeta,
+                ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
+              });
+            }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
           });
         }
       });
@@ -1728,33 +1933,28 @@ export class QQ2World implements World {
           const text = attach && got.preview
             ? withNote(got.text, GIF_PREVIEW_NOTE)
             : attachAllowed || !newAndOk ? got.text : withNote(got.text, attachOffNote(img.id));
-          return host.pushEvent({
+          const eventBlobs: BlobInput[] = [];
+          if (attach) {
+            eventBlobs.push(imageAttachment(img.id, attach, got.preview ? 'image/png' : (got.mime ?? 'image/jpeg'), !!got.preview));
+            if (got.preview && got.bytes) {
+              eventBlobs.push(gifOriginalAttachment(img.id, got.bytes, this.images!.filename(img.id)));
+            }
+          }
+          return pushFollowUp({
             type: 'qq.image',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
             text,
-            meta: { conv, message_id: msg.message_id, image_id: img.id },
-            ...(attach
-              ? { blobs: [imageAttachment(img.id, attach, got.preview ? 'image/png' : (got.mime ?? 'image/jpeg'), !!got.preview)] }
-              : {}),
+            meta: { message_id: msg.message_id, image_id: img.id },
+            ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
           });
         }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       });
-    }
-    // 引用回复指向的消息不在索引里(未被记录):异步取原文,不阻塞当前投递
-    const replySeg = msg.message.find((s) => s.type === 'reply');
-    if (replySeg) {
-      const rid = String(replySeg.data?.id ?? '');
-      if (rid && !this.knownMessages.has(rid)) {
-        this.lookupUncapturedReply(rid, conv, msg.message_id);
-      }
     }
 
     // 转发的聊天记录:异步展开内容,不阻塞当前投递(同一套延迟到达风格)
     const forwardSeg = msg.message.find((s) => s.type === 'forward');
     if (forwardSeg) {
       const resId = String(forwardSeg.data?.id ?? '');
-      if (resId) this.lookupForward(resId, conv, msg.message_id);
+      if (resId) this.lookupForward(resId, msg.message_id, pushFollowUp);
     }
 
     // 文件/语音**没赶上时限**的:先让消息本身出去,内容稍后作为单独事件到达
@@ -1764,34 +1964,28 @@ export class QQ2World implements World {
       if (!files) break;
       void files
         .resolve(id)
-        .then((got) =>
-          host.pushEvent({
-            type: 'qq.file',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
-            text: got.rendered,
-            meta: { conv, message_id: msg.message_id, file_id: id },
-          }),
-        )
+        .then((got) => pushFollowUp({
+          type: 'qq.file',
+          text: got.rendered,
+          meta: { message_id: msg.message_id, file_id: id },
+        }))
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
     if (voice && transcript === null) {
       void voice
         .then((got) => {
           const result = recordCount > 1 ? `[本条消息含多段语音，转写对应的语音段未知] ${got}` : got;
-          return host.pushEvent({
+          return pushFollowUp({
             type: 'qq.transcript',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
             text: `${heading} ${result}`,
-            meta: messageRef,
+            meta: { message_id: msg.message_id },
           });
         })
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
   }
 
-  /** 将文件段换成预览或占位。消息按序处理，慢下载的结果稍后补发。 */
+  /** 将文件段换成预览或占位（多个文件并发预取，避免串行卡住消息队列）。 */
   private async prepareInboundFiles(
     msg: OneBotGroupMessage,
     conv: Conv,
@@ -1804,15 +1998,13 @@ export class QQ2World implements World {
       return { patched: msg, deferredFiles };
     }
 
-    const patched: Segment[] = [];
-    for (const seg of segments) {
-      if (seg.type === 'file') {
+    const patched = await Promise.all(
+      segments.map(async (seg): Promise<Segment> => {
+        if (seg.type !== 'file') return seg;
         const text = await this.inlineFile(files, conv, seg, deferredFiles, config.waitMs);
-        patched.push({ type: 'text', data: { text } });
-        continue;
-      }
-      patched.push(seg);
-    }
+        return { type: 'text', data: { text } };
+      }),
+    );
     return { patched: { ...msg, message: patched }, deferredFiles };
   }
 
@@ -1855,40 +2047,122 @@ export class QQ2World implements World {
    * 系统事件说明情况;不在当前消息处理里同步等待,避免打乱事件的到达顺序
    * (与被动识图的延迟到达是同一套非阻塞风格)。
    */
-  private lookupUncapturedReply(rid: string, conv: Conv, ofMessageId: number | string): void {
-    const host = this.host;
-    const driver = this.driver;
-    if (!host || !driver) return;
+  private async fetchUncapturedReply(
+    driver: OneBotDriver,
+    rid: string,
+    selfId: number,
+  ): Promise<
+    | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
+    | { ok: false; error: string }
+  > {
     const midNum = Number(rid);
-    void driver
-      .callApi('get_msg', { message_id: Number.isFinite(midNum) ? midNum : rid })
-      .then(
-        (data) => {
-          const d = data as {
-            sender?: { nickname?: string; card?: string; user_id?: number };
-            message?: Segment[] | string;
-          };
-          const uid = d?.sender?.user_id;
-          const name = d?.sender?.card || d?.sender?.nickname || (uid !== undefined ? String(uid) : rid);
-          const body = typeof d?.message === 'string' ? d.message : renderSegmentsPlain(d?.message ?? []);
-          host.pushEvent({
+    try {
+      const data = await driver.callApi('get_msg', { message_id: Number.isFinite(midNum) ? midNum : rid });
+      const d = data as {
+        sender?: { nickname?: string; card?: string; user_id?: number };
+        message?: Segment[] | string;
+      };
+      const uid = d?.sender?.user_id;
+      const isSelf = selfId > 0 && uid !== undefined && Number(uid) === selfId;
+      const name = d?.sender?.card || d?.sender?.nickname || (uid !== undefined ? String(uid) : rid);
+      const body = typeof d?.message === 'string' ? d.message : renderSegmentsPlain(d?.message ?? []);
+      return { ok: true, uid, name, body, isSelf };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private emitUncapturedReply(
+    lookup: Promise<
+      | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
+      | { ok: false; error: string }
+    >,
+    ctx: {
+      rid: string;
+      conv: Conv;
+      ofMessageId: number | string;
+      triggeringText: string;
+      triggeringBlobs: BlobInput[];
+      deferredMsgEvent: PushedEvent;
+      deferredMode?: QQMode;
+      isUncaptured: boolean;
+      knownReply?: { conv: Conv; ts: string; senderId?: string };
+      wakeState: WakeState;
+    },
+  ): Promise<void> {
+    const host = this.host;
+    if (!host) return Promise.resolve();
+    return lookup.then(async (res) => {
+      if (res.ok && res.uid !== undefined && ctx.knownReply && !ctx.knownReply.senderId) {
+        ctx.knownReply.senderId = String(res.uid);
+      }
+      const recalled = this.isRecalled(ctx.conv, ctx.ofMessageId);
+      const isSelfReply = res.ok && res.isSelf;
+      const wake = !recalled && (ctx.wakeState.mentioned || (isSelfReply && ctx.conv.kind === 'group'));
+      if (wake) {
+        ctx.wakeState.mentioned = true;
+        ctx.wakeState.archiveOnly = false;
+        ctx.wakeState.digestWindow = undefined;
+        // 仅当原消息此前确实被模式压下（睡眠/压缩）且确认引用了 bot 自己，
+        // 才在立即投递中补带原消息正文与附件；私聊/攒批不重复正文。
+        const includeTriggering = ctx.deferredMode !== undefined;
+        const baseText = ctx.isUncaptured
+          ? res.ok
+            ? `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${res.name}${res.uid !== undefined ? `(${res.uid})` : ''}: ${res.body}`
+            : `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获),原文也没能取到:${res.error}`
+          : `[系统] #${ctx.ofMessageId} 引用了你的消息 #${ctx.rid}`;
+        const fullText = includeTriggering ? `${baseText}\n${ctx.triggeringText}` : baseText;
+        try {
+          await host.pushEvent({
             type: 'qq.reply.uncaptured',
             ts: nowIso(this.timezone),
             source: EVENT_SOURCE,
-            text: `[系统] #${ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${name}${uid !== undefined ? `(${uid})` : ''}: ${body}`,
-            meta: { conv, message_id: rid },
-          }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-        },
-        (err) => {
-          host.pushEvent({
-            type: 'qq.reply.uncaptured',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
-            text: `[系统] #${ofMessageId} 引用的消息不在你的记录里(未被捕获),原文也没能取到:${err instanceof Error ? err.message : String(err)}`,
-            meta: { conv, message_id: rid },
-          }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-        },
-      );
+            text: fullText,
+            meta: { conv: ctx.conv, message_id: ctx.rid, [MENTION_META_KEY]: true },
+            ...(includeTriggering && ctx.triggeringBlobs.length ? { blobs: ctx.triggeringBlobs } : {}),
+          }, { trigger: 'flush' });
+        } catch (e) {
+          host.log.warn('事件投递失败', { err: String(e) });
+        }
+        return;
+      }
+
+      // 未命中唤醒（引用他人 / 查询失败 / 原消息在查询期间已被撤回）：
+      // 1) 若原消息已撤回或源自睡眠模式，锁定本条及迟到补发仅落库，不因期间切到攒批而漏投；
+      // 2) 若原消息源自压缩模式且未撤回，按当前模式补进摘要或随已切出的攒批结算，绝不误删撤回通知。
+      if (recalled) {
+        ctx.wakeState.archiveOnly = true;
+      } else if (ctx.deferredMode === 'digest') {
+        const nowMode = this.currentMode();
+        if (nowMode === 'sleep' || ctx.wakeState.digestWindow?.discarded) {
+          ctx.wakeState.archiveOnly = true;
+        } else if (nowMode === 'digest') {
+          ctx.wakeState.digestWindow = this.digestWindow;
+          this.accumulateDigest(ctx.deferredMsgEvent, ctx.conv);
+        } else {
+          ctx.wakeState.digestWindow = undefined;
+          // 查询期间由压缩切到攒批：将这条未唤醒的普通消息补结算出去，避免无声丢失。
+          this.digest.push(ctx.deferredMsgEvent, ctx.conv);
+          await this.settleDigest('debounce');
+        }
+      }
+
+      if (!ctx.isUncaptured) return;
+      const baseText = res.ok
+        ? `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${res.name}${res.uid !== undefined ? `(${res.uid})` : ''}: ${res.body}`
+        : `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获),原文也没能取到:${res.error}`;
+      try {
+        await host.pushEvent({
+          type: 'qq.reply.uncaptured',
+          ts: nowIso(this.timezone),
+          source: EVENT_SOURCE,
+          text: baseText,
+          meta: { conv: ctx.conv, message_id: ctx.rid },
+        }, ctx.wakeState.archiveOnly ? { deliver: false } : undefined);
+      } catch (e) {
+        host.log.warn('事件投递失败', { err: String(e) });
+      }
+    });
   }
 
   /** 解开 NapCat 记录与 OneBot 标准 node 段这两种外壳,拿到装着字段的那一层。 */
@@ -1928,8 +2202,8 @@ export class QQ2World implements World {
       typeof nicknameValue === 'string' && nicknameValue && nicknameValue !== PLACEHOLDER_NICKNAME
         ? nicknameValue
         : undefined;
-    const isSelf =
-      uid !== undefined && String(uid) === String(this.driver?.identity?.selfId);
+    const selfId = this.driver?.confirmedSelfId;
+    const isSelf = uid !== undefined && selfId !== undefined && String(uid) === String(selfId);
     const name = isSelf ? '你' : (nickname ?? (uid !== undefined ? String(uid) : '?'));
     const raw = n.content ?? n.message ?? n.raw_message;
     const segs = Array.isArray(raw) ? (raw as Segment[]) : [];
@@ -2060,7 +2334,7 @@ export class QQ2World implements World {
    */
   private recoverForwardSelfNodes(nodes: ForwardNode[]): ForwardNode[] {
     const host = this.host;
-    const selfId = this.driver?.identity?.selfId;
+    const selfId = this.driver?.confirmedSelfId;
     // 说明行不是协议里的话,不参与「有没有自身节点」与其后的时间窗判断
     const real = nodes.filter((n) => !n.note);
     if (!host || selfId === undefined || real.some((n) => n.userId === String(selfId))) {
@@ -2121,7 +2395,11 @@ export class QQ2World implements World {
    * 转发(合并转发)消息:异步用扩展动作 get_forward_msg 取具体内容,取到与否都
    * 追加一条系统事件;不阻塞当前消息投递(同上,非阻塞延迟到达风格)。
    */
-  private lookupForward(resId: string, conv: Conv, ofMessageId: number | string): void {
+  private lookupForward(
+    resId: string,
+    ofMessageId: number | string,
+    pushFollowUp: PushFollowUp,
+  ): void {
     const host = this.host;
     const driver = this.driver;
     if (!host || !driver) return;
@@ -2151,24 +2429,20 @@ export class QQ2World implements World {
         const header = collapsed
           ? `[系统] #${ofMessageId} 引用的转发消息展开如下(里面的发言人身份没能取到,可能是多个人在说话):`
           : `[系统] #${ofMessageId} 引用的转发消息展开如下:`;
-        host.pushEvent({
+        pushFollowUp({
           type: 'qq.forward',
-          ts: nowIso(this.timezone),
-          source: EVENT_SOURCE,
           text: `${header}\n${body}`,
-          meta: { conv, forward_id: resId },
+          meta: { forward_id: resId },
         })
           // 正文先出去;图的字节随后在后台取回(编号已给她,要的时候用 qq2_get_image)
           .then(() => this.prefetchForwardImages(sink.images))
           .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       },
       (err) => {
-        host.pushEvent({
+        pushFollowUp({
           type: 'qq.forward',
-          ts: nowIso(this.timezone),
-          source: EVENT_SOURCE,
           text: `[系统] #${ofMessageId} 转发的消息没能展开:${err instanceof Error ? err.message : String(err)}`,
-          meta: { conv, forward_id: resId },
+          meta: { forward_id: resId },
         }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       },
     );
@@ -2180,6 +2454,7 @@ export class QQ2World implements World {
     const userId = String(ev.user_id ?? '');
     const name = this.nameByUserId.get(userId) ?? userId;
     const mid = String(ev.message_id ?? '');
+    if (mid) this.markRecalled(conv, mid);
     const t = shortTime(this.timezone);
     const tail = this.knownMessages.has(mid) ? `一条消息(#${mid})` : '一条消息';
     host.pushEvent({
@@ -2240,17 +2515,22 @@ export class QQ2World implements World {
     return '戳了戳';
   }
 
-  private handlePoke(ev: OneBotEvent, gid: number): void {
+  private handlePoke(ev: OneBotEvent, conv: Conv): void {
     const host = this.host!;
-    const conv: Conv = { kind: 'group', id: gid };
     const idn = this.driver?.identity;
-    const selfId = idn?.selfId ?? -1;
-    const userId = String(ev.user_id ?? '');
-    const targetId = String(ev.target_id ?? '');
-    const name = this.nameByUserId.get(userId) ?? userId;
+    const selfId = this.resolveSelfId(ev);
+    // 私聊戳一戳里部分协议端（如 SnowLuma）把会话对端放 user_id、把实际发起人放 sender_id
+    const actorRaw = ev.sender_id ?? ev.user_id;
+    const actorId = String(actorRaw ?? '').trim();
+    const targetId = String(ev.target_id ?? '').trim();
+    // 过滤 bot 自己发起的戳一戳回声，不误记成对方发起，更不误唤醒
+    if (selfId > 0 && Number(actorId) === selfId) return;
+    const pokedSelf = selfId > 0 && Number(targetId) === selfId;
+    const name = this.nameByUserId.get(actorId) ?? actorId;
+    const selfLabel = idn && idn.selfId === selfId && idn.nickname ? `${idn.nickname}(你)` : '你';
     const targetLabel =
-      Number(targetId) === selfId
-        ? `${idn?.nickname ?? '你'}(你)`
+      selfId > 0 && Number(targetId) === selfId
+        ? selfLabel
         : `${this.nameByUserId.get(targetId) ?? targetId}(${targetId})`;
     const action = this.extractPokeAction(ev.raw_info);
     const t = shortTime(this.timezone);
@@ -2258,10 +2538,15 @@ export class QQ2World implements World {
       type: 'qq.poke',
       ts: nowIso(this.timezone),
       source: EVENT_SOURCE,
-      text: `[${this.convLabel(conv)} ${t}] ${name}(${userId}) ${action} ${targetLabel}`,
-      senderKey: userId,
-      meta: { user_id: ev.user_id, conv },
-    }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
+      text: `[${this.convLabel(conv)} ${t}] ${name}(${actorId}) ${action} ${targetLabel}`,
+      senderKey: actorId,
+      meta: {
+        user_id: actorRaw,
+        target_id: ev.target_id,
+        conv,
+        ...(pokedSelf ? { [MENTION_META_KEY]: true } : {}),
+      },
+    }, pokedSelf ? { trigger: 'flush' } : undefined).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
   }
 
   /** 启动时从事件库meta重建 已记录消息索引 与 QQ号→称呼 映射 */
@@ -2271,10 +2556,23 @@ export class QQ2World implements World {
     for (const e of events) {
       const mid = e.meta?.message_id;
       const conv = e.meta?.conv as Conv | undefined;
-      if (mid !== undefined && conv && (conv.kind === 'group' || conv.kind === 'private')) {
+      // 只让原始消息事件（qq.self / qq.message）决定消息作者和时间，
+      // 保留实际作者 QQ 号，既防止贴表情覆盖作者，也防止换号后引用旧号误唤醒新号。
+      if (
+        (e.type === 'qq.self' || e.type === 'qq.message') &&
+        mid !== undefined &&
+        conv &&
+        (conv.kind === 'group' || conv.kind === 'private')
+      ) {
+        const rawAuthor = e.meta?.user_id ?? e.senderKey;
+        const senderId =
+          rawAuthor !== undefined && rawAuthor !== null && /^\d+$/.test(String(rawAuthor))
+            ? String(rawAuthor)
+            : undefined;
         this.knownMessages.set(String(mid), {
           conv: { kind: conv.kind, id: Number(conv.id) },
           ts: e.ts,
+          ...(senderId ? { senderId } : {}),
         });
       }
       const uid = e.meta?.user_id;
@@ -2478,6 +2776,8 @@ export class QQ2World implements World {
       const selfBody = [part.text, imgMark, voiceMark].filter(Boolean).join(' ');
       const idTag = messageId !== undefined ? `#${messageId} ` : '';
       try {
+        const { selfId: confirmedSelfId, senderKey, meta } = confirmedSender(driver);
+        const sentSeq = driver.connectionSeq;
         const env = await host.pushEvent(
           {
             type: 'qq.self',
@@ -2499,19 +2799,22 @@ export class QQ2World implements World {
                       ],
                     }
                   : {}),
-            senderKey: String(driver.identity?.selfId ?? 'self'),
-            meta: {
-              message_id: messageId,
-              user_id: driver.identity?.selfId,
-              sender_name: driver.identity?.nickname,
-              conv: target,
-            },
+            senderKey,
+            meta: { message_id: messageId, ...meta, conv: target },
           },
           { deliver: false },
         );
-        // 自己发出去的也进索引:可以引用回复自己刚说过的话
+        // 自己发出去的也进索引并记录当前连接确认的实际账号；若登录回包尚未到达，先记入待回填表并在后续引用时允许 get_msg 补判
         if (messageId !== undefined) {
-          this.knownMessages.set(String(messageId), { conv: target, ts: env.ts });
+          const midKey = String(messageId);
+          this.knownMessages.set(midKey, {
+            conv: target,
+            ts: env.ts,
+            ...(confirmedSelfId !== undefined ? { senderId: String(confirmedSelfId) } : {}),
+          });
+          if (confirmedSelfId === undefined) {
+            this.pendingSelfSentIds.set(midKey, sentSeq);
+          }
         }
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);
@@ -2578,8 +2881,9 @@ export class QQ2World implements World {
     return {
       ...MODE_DECL,
       handler: async (args) => {
-        const mode = args.mode;
-        if (!isQQMode(mode)) return `[bad input] mode must be one of ${QQ_MODES.join(', ')}`;
+        const rawMode = args.mode;
+        const mode = normalizeQQMode(rawMode);
+        if (!mode) return `[bad input] mode must be one of ${QQ_MODES.join(', ')}`;
         const rawMinutes = args.minutes;
         if (rawMinutes !== undefined) {
           const n = Number(rawMinutes);
@@ -2589,8 +2893,9 @@ export class QQ2World implements World {
           this.setDigestMinutes(n);
         }
         this.setMode(mode);
+        const mergedNote = rawMode === 'focus' ? '（原专注档已合并进攒批档）' : '';
         const period = `现在每 ${this.currentDigestMinutes()} 分钟结一次账。`;
-        return `[mode → ${MODE_LABEL[mode]}(${mode})] ${MODE_RECEIPT[mode]}`
+        return `[mode → ${MODE_LABEL[mode]}(${mode})]${mergedNote} ${MODE_RECEIPT[mode]}`
           + `${mode === 'digest' || rawMinutes !== undefined ? ` ${period}` : ''}`;
       },
     };
@@ -2665,7 +2970,9 @@ export class QQ2World implements World {
           } else {
             const got = host.blob(imageArg);
             if (!got) return `[send failed] no blob for ${imageArg}; use an IMG-N, a log: handle from a [blob ...] line, or a mem: handle from your workspace`;
-            if (!got.mime.startsWith('image/')) return `[send failed] ${imageArg} is ${got.mime}, not an image`;
+            // 原 GIF 等原件交接句柄以 application/octet-stream 落库，按文件头字节识别是不是图
+            const mime = detectImageMime(got.bytes) ?? got.mime;
+            if (!mime.startsWith('image/')) return `[send failed] ${imageArg} is ${got.mime}, not an image`;
             imageRef = imageArg;
             const desc = this.vision?.descriptionByHash(createHash('sha256').update(got.bytes).digest('hex'));
             previewLine = desc
@@ -2767,13 +3074,14 @@ export class QQ2World implements World {
     const fileLabel = `「${file.name}」（${formatBytes(file.bytes.byteLength)}）`;
     const receipt = `[桥确认 → ${dest}] 桥已返回文件 ID，对应文件 ${fileLabel}。文件是否可见，以 QQ 聊天记录或群文件为准。`;
     try {
+      const { senderKey, meta } = confirmedSender(driver);
       await host.pushEvent({
         type: 'qq.self',
         source: EVENT_SOURCE,
         ts: nowIso(this.timezone),
         text: `[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: [桥已返回文件 ID] ${fileLabel}`,
-        senderKey: String(driver.identity?.selfId ?? 'self'),
-        meta: { conv: target, user_id: driver.identity?.selfId, sender_name: driver.identity?.nickname, file_id: fileId },
+        senderKey,
+        meta: { conv: target, ...meta, file_id: fileId },
       }, { deliver: false });
     } catch {
       return `${receipt}\n本地回录失败，别重发。`;
@@ -2821,7 +3129,7 @@ export class QQ2World implements World {
                 const got = host.blob(draft.imageRef);
                 if (!got) return `[send failed] blob ${draft.imageRef} is gone (draft kept)`;
                 imageBytes = got.bytes;
-                imageMime = got.mime;
+                imageMime = detectImageMime(got.bytes) ?? got.mime;
               }
             }
             const receipt = await this.sendToTarget(draft.target, {
@@ -3163,7 +3471,10 @@ export class QQ2World implements World {
     }
     const preview = original ? undefined : images.readGifPreview(id, got.bytes);
     return preview
-      ? attachImage(id, preview, 'image/png', images.describeId(id), true)
+      ? attachImage(id, preview, 'image/png', images.describeId(id), true, {
+          bytes: got.bytes,
+          name: images.filename(id),
+        })
       : attachImage(id, got.bytes, got.mime, images.describeId(id));
   }
 
@@ -3175,7 +3486,16 @@ export class QQ2World implements World {
     try {
       const got = original ? await vision.getImageBytes(id) : await vision.getDisplayImage(id);
       if (!got) return imageNotFound(id);
-      return attachImage(id, got.buffer, got.mime, undefined, 'preview' in got && got.preview === true);
+      const isPreview = 'preview' in got && got.preview === true;
+      const orig = isPreview ? await vision.getImageBytes(id).catch(() => null) : null;
+      return attachImage(
+        id,
+        got.buffer,
+        got.mime,
+        undefined,
+        isPreview,
+        orig ? { bytes: orig.buffer, name: vision.filename(id) } : undefined,
+      );
     } catch (e) {
       return `[取回失败] ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -3254,7 +3574,7 @@ function attachOffNote(id: string): string {
   return `本群自动看图已关,要看用 qq2_get_image("${id}")`;
 }
 
-const GIF_PREVIEW_NOTE = '附件为 GIF 九宫图，从左到右、从上到下按顺序取帧';
+const GIF_PREVIEW_NOTE = '预览为 GIF 九宫图（从左到右、从上到下按顺序取帧）；保存或转发原 GIF 请用下方原件句柄，不要 save_blob 九宫图';
 
 /** 归一化文件编号,口径与图片一致:"FILE-3"/"file3"/"3" → "FILE-3" */
 function normalizeFileId(raw: string): string {
@@ -3294,17 +3614,52 @@ function imageNotFound(id: string): string {
     + 'qq2_grep_history with pattern IMG-.';
 }
 
+function ensureGifFilename(id: string, name?: string): string {
+  if (!name) return `${id}.gif`;
+  const suffix = extOf(name);
+  if (suffix === '.gif') return name;
+  const stem = suffix ? name.slice(0, name.length - suffix.length) : name;
+  return `${stem || id}.gif`;
+}
+
+/** 原 GIF 的非视觉二进制附件句柄：不进视觉上下文，可直接 save_blob 保存真动图或传给 qq2_draft 发图。 */
+function gifOriginalAttachment(id: string, bytes: Uint8Array, name?: string): BlobInput {
+  const fileName = ensureGifFilename(id, name);
+  return {
+    bytes,
+    mime: 'application/octet-stream',
+    name: fileName,
+    fallbackText: `GIF 原件 ${id}（${fileName}，保存或转发动图请用此句柄，不要保存九宫图）`,
+  };
+}
+
 function imageAttachment(id: string, bytes: Uint8Array, mime: string, gifPreview = false): BlobInput {
   return { bytes, mime, name: id, fallbackText: `图片 ${id}${gifPreview ? '（GIF 九宫图）' : ''}` };
 }
 
-/** 按编号取回一张图片或它的 GIF 预览。 */
-function attachImage(id: string, bytes: Uint8Array, mime: string, described?: string, gifPreview = false): ToolOutcome {
+/** 按编号取回一张图片或它的 GIF 预览（GIF 预览同时附原件二进制句柄，避免误存九宫图）。 */
+function attachImage(
+  id: string,
+  bytes: Uint8Array,
+  mime: string,
+  described?: string,
+  gifPreview = false,
+  gifOriginal?: { bytes: Uint8Array; name?: string },
+): ToolOutcome {
   const head = described ?? `[图片 ${id}${mime === 'image/gif' ? '(GIF)' : ''} ${Math.round(bytes.byteLength / 1024)}KB]`;
-  const note = gifPreview ? ` ${GIF_PREVIEW_NOTE}。要取原 GIF，请用 qq2_get_image 并设 original=true。` : '';
+  const note = gifPreview
+    ? ` ${GIF_PREVIEW_NOTE}。若需直接以 image/gif 挂载给视觉模型，可设 original=true。`
+    : '';
+  const blobs: BlobInput[] = [imageAttachment(id, bytes, mime, gifPreview)];
+  if (gifPreview && gifOriginal) {
+    blobs.push(gifOriginalAttachment(id, gifOriginal.bytes, gifOriginal.name));
+  }
+  const saveTip = gifPreview && gifOriginal
+    ? '要留住真动图请用下方「GIF 原件」的 log: 句柄调用 save_blob 存成 .gif（不要存九宫图）。'
+    : '要留就用 save_blob 存进你的工作区;不存的话它只在这次上下文里。';
   return {
-    text: `${head} 取回来了。${note} 要留就用 save_blob 存进你的工作区;不存的话它只在这次上下文里。`,
-    blobs: [imageAttachment(id, bytes, mime, gifPreview)],
+    text: `${head} 取回来了。${note} ${saveTip}`,
+    blobs,
   };
 }
 

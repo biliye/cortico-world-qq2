@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { nullLogger } from 'cortico/core/util.ts';
 import type { EventEnvelope, Logger, PushOptions, WorldHost } from 'cortico/core/types.ts';
+import { listenForFetch } from './helpers/http-server.ts';
 import { MockNapCat } from './helpers/mock-napcat.ts';
 import { QQ2World } from '../src/world.ts';
 import { IMAGES_DEFAULTS } from '../src/config.ts';
@@ -91,9 +92,7 @@ async function serveImage(bytes: Uint8Array): Promise<typeof imageServer> {
     }
     res.writeHead(404).end();
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
+  const port = await listenForFetch(server);
   return {
     url: (name: string) => `http://127.0.0.1:${port}/${name}`,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),

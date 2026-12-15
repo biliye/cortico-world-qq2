@@ -42,10 +42,35 @@ export class MockNapCat {
   transcribeVoice?: (messageId: unknown) => Promise<MockTranscription> | MockTranscription;
   /** 测试回执延迟：消息已收下，但暂不返回 echo。 */
   holdSendReplies = false;
+  /** 测试身份初始化慢/挂起：暂不回复 get_login_info。 */
+  holdLoginInfo = false;
+  /** 登录号已返回，群资料仍在途。 */
+  holdGroupInfo = false;
+  private heldGroupReplies: Array<() => void> = [];
+
+  get pendingGroupInfo(): number {
+    return this.heldGroupReplies.length;
+  }
+
+  releaseGroupInfo(): void {
+    for (const reply of this.heldGroupReplies.splice(0)) reply();
+  }
+  /** 测试 get_msg 慢/挂起：暂不回复 get_msg。 */
+  holdGetMsg = false;
   private heldSendReplies: Array<() => void> = [];
+  private heldLoginReplies: Array<() => void> = [];
+  private heldGetMsgReplies: Array<() => void> = [];
 
   releaseSendReplies(): void {
     for (const reply of this.heldSendReplies.splice(0)) reply();
+  }
+
+  releaseLoginInfo(): void {
+    for (const reply of this.heldLoginReplies.splice(0)) reply();
+  }
+
+  releaseGetMsg(): void {
+    for (const reply of this.heldGetMsgReplies.splice(0)) reply();
   }
 
   private server?: WebSocketServer;
@@ -133,15 +158,22 @@ export class MockNapCat {
 
     switch (action) {
       case 'get_login_info':
-        ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname });
+        if (this.holdLoginInfo) {
+          this.heldLoginReplies.push(() => ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname }));
+        } else {
+          ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname });
+        }
         return;
-      case 'get_group_info':
-        ok({
+      case 'get_group_info': {
+        const reply = () => ok({
           group_id: this.opts.groupId,
           group_name: this.opts.groupName,
           member_count: 42,
         });
+        if (this.holdGroupInfo) this.heldGroupReplies.push(reply);
+        else reply();
         return;
+      }
       case 'get_group_member_info':
         ok({
           group_id: this.opts.groupId,
@@ -168,9 +200,13 @@ export class MockNapCat {
         return;
       }
       case 'get_msg': {
-        const data = this.msgById.get(String(params.message_id));
-        if (data === undefined) fail(1404, '消息不存在');
-        else ok(data);
+        const reply = () => {
+          const data = this.msgById.get(String(params.message_id));
+          if (data === undefined) fail(1404, '消息不存在');
+          else ok(data);
+        };
+        if (this.holdGetMsg) this.heldGetMsgReplies.push(reply);
+        else reply();
         return;
       }
       case 'get_forward_msg': {
@@ -264,6 +300,7 @@ export class MockNapCat {
       post_type: 'message',
       message_type: 'group',
       sub_type: 'normal',
+      self_id: this.opts.selfId,
       group_id: args.group_id ?? this.opts.groupId,
       user_id: args.user_id,
       message_id,
@@ -282,20 +319,24 @@ export class MockNapCat {
   /** 推送私聊消息。 */
   emitPrivateMessage(args: {
     user_id: number;
-    text: string;
+    text?: string;
+    segments?: Segment[];
     nickname?: string;
   }): number {
     const message_id = ++this.messageIdSeq;
+    const segments: Segment[] =
+      args.segments ?? [{ type: 'text', data: { text: args.text ?? '' } }];
     this.emitRaw({
       post_type: 'message',
       message_type: 'private',
       sub_type: 'friend',
+      self_id: this.opts.selfId,
       user_id: args.user_id,
       message_id,
       time: Math.floor(Date.now() / 1000),
       sender: { user_id: args.user_id, nickname: args.nickname ?? '' },
-      message: [{ type: 'text', data: { text: args.text } }],
-      raw_message: args.text,
+      message: segments,
+      raw_message: args.text ?? '',
     });
     return message_id;
   }
@@ -360,19 +401,29 @@ export class MockNapCat {
     });
   }
 
-  /** 推群戳一戳通知(NapCat: notify/poke) */
+  /** 强制踢掉当前所有已连上的客户端（模拟断线重连用）。 */
+  dropClients(): void {
+    for (const ws of this.clients) ws.terminate();
+    this.clients.clear();
+  }
+
+  /** 推群或私聊戳一戳通知(notify/poke)；传 group_id=null 为私聊戳一戳 */
   emitPoke(args: {
     user_id: number;
+    sender_id?: number;
     target_id: number;
-    group_id?: number;
+    group_id?: number | null;
     rawInfo?: Array<Record<string, unknown>>;
   }): void {
+    const groupId = args.group_id === null ? undefined : (args.group_id ?? this.opts.groupId);
     this.emitRaw({
       post_type: 'notice',
       notice_type: 'notify',
       sub_type: 'poke',
-      group_id: args.group_id ?? this.opts.groupId,
+      self_id: this.opts.selfId,
+      ...(groupId !== undefined ? { group_id: groupId } : {}),
       user_id: args.user_id,
+      ...(args.sender_id !== undefined ? { sender_id: args.sender_id } : {}),
       target_id: args.target_id,
       raw_info: args.rawInfo,
       time: Math.floor(Date.now() / 1000),

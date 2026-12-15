@@ -11,9 +11,9 @@
  *
  * 落盘:`{dataDir}/qq-images/registry.jsonl` 记每张图的元数据,字节按 sha256 命名(同内容只一份)。
  */
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { nullLogger, shortTime } from 'cortico/core/util.ts';
 import { cachedGifPreview, isGif } from './gif-preview.ts';
@@ -66,13 +66,18 @@ export interface ImageLibraryDeps {
   fetchImpl?: typeof fetch;
 }
 
+const BYTES_CACHE_MAX_ITEMS = 32;
+const BYTES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
 export class ImageLibrary {
   private readonly dir: string;
   private readonly registryPath: string;
   private readonly deps: ImageLibraryDeps;
-  private readonly log: Logger;
+  private log: Logger;
   private records = new Map<string, ImageRecord>();
+  private firstByHash = new Map<string, string>();
   private bytesCache = new Map<string, { bytes: Uint8Array; mime: string }>();
+  private bytesCacheTotal = 0;
   private inFlight = new Map<string, Promise<PrecheckResult>>();
   private counter = 0;
 
@@ -83,6 +88,10 @@ export class ImageLibrary {
     this.registryPath = join(this.dir, 'registry.jsonl');
     if (!existsSync(this.dir)) mkdirSync(this.dir, { recursive: true });
     this.load();
+  }
+
+  setLogger(log: Logger): void {
+    this.log = log;
   }
 
   /** 登记一张待取回的图,分配 IMG-N(消息落库后由 attachMessage 回填消息号) */
@@ -165,7 +174,7 @@ export class ImageLibrary {
       rec.hash = createHash('sha256').update(got.bytes).digest('hex');
       this.match(rec);
       this.writeBytes(rec, got.bytes);
-      this.bytesCache.set(id, { bytes: got.bytes, mime });
+      this.cacheBytes(id, got.bytes, mime);
       this.persist(rec);
       const preview = rec.gif && !rec.dupOf ? cachedGifPreview(this.dir, rec.hash, got.bytes) : undefined;
       return { record: rec, bytes: got.bytes, mime, preview, text: this.describe(rec) };
@@ -181,17 +190,43 @@ export class ImageLibrary {
     return { record: rec, text: `[图片 ${rec.id} —— ${verb}:${reason}]` };
   }
 
-  /** 同一个 id 重复取回时用内存里的字节;重启后重取。 */
+  /** 同一个 id 重复取回时用内存里的字节(有容量上限);未命中则从盘读取。 */
   async readBytes(id: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
     const cached = this.bytesCache.get(id);
-    if (cached) return cached;
+    if (cached) {
+      // LRU：命中移到队尾
+      this.bytesCache.delete(id);
+      this.bytesCache.set(id, cached);
+      return cached;
+    }
     const rec = this.records.get(id);
     if (!rec?.file || !rec.mime) return null;
     const path = join(this.dir, rec.file);
     if (!existsSync(path)) return null;
     const bytes = new Uint8Array(readFileSync(path));
-    this.bytesCache.set(id, { bytes, mime: rec.mime });
+    this.cacheBytes(id, bytes, rec.mime);
     return { bytes, mime: rec.mime };
+  }
+
+  private cacheBytes(id: string, bytes: Uint8Array, mime: string): void {
+    const existing = this.bytesCache.get(id);
+    if (existing) {
+      this.bytesCacheTotal -= existing.bytes.byteLength;
+      this.bytesCache.delete(id);
+    }
+    if (bytes.byteLength > BYTES_CACHE_MAX_BYTES) return;
+    while (
+      this.bytesCache.size >= BYTES_CACHE_MAX_ITEMS ||
+      (this.bytesCache.size > 0 && this.bytesCacheTotal + bytes.byteLength > BYTES_CACHE_MAX_BYTES)
+    ) {
+      const oldest = this.bytesCache.keys().next().value;
+      if (oldest === undefined) break;
+      const entry = this.bytesCache.get(oldest);
+      this.bytesCache.delete(oldest);
+      if (entry) this.bytesCacheTotal -= entry.bytes.byteLength;
+    }
+    this.bytesCache.set(id, { bytes, mime });
+    this.bytesCacheTotal += bytes.byteLength;
   }
 
   /** Older cache entries may only have the original GIF. Generate its preview on first lookup. */
@@ -228,15 +263,15 @@ export class ImageLibrary {
     if (!existsSync(path)) writeFileSync(path, bytes);
   }
 
-  /** 查重:字节相同(sha256 一致)才记 `dupOf`。 */
+  /** 查重:字节相同(sha256 一致)才记 `dupOf`，用哈希索引 O(1) 查找。 */
   private match(rec: ImageRecord): void {
-    for (const other of this.records.values()) {
-      if (other.id === rec.id) continue;
-      if (other.hash && other.hash === rec.hash) {
-        rec.dupOf = other.id;
-        return;
-      }
+    if (!rec.hash) return;
+    const firstId = this.firstByHash.get(rec.hash);
+    if (firstId && firstId !== rec.id) {
+      rec.dupOf = firstId;
+      return;
     }
+    if (!firstId) this.firstByHash.set(rec.hash, rec.id);
   }
 
   /** 内联进消息正文的一句:她据此知道有图、有号、有没有见过。 */
@@ -269,7 +304,9 @@ export class ImageLibrary {
   clear(): number {
     const n = this.records.size;
     this.records.clear();
+    this.firstByHash.clear();
     this.bytesCache.clear();
+    this.bytesCacheTotal = 0;
     this.inFlight.clear();
     this.counter = 0;
     try {
@@ -290,6 +327,9 @@ export class ImageLibrary {
         const rec = JSON.parse(line) as ImageRecord;
         if (!rec.id) continue;
         this.records.set(rec.id, rec);
+        if (rec.hash && !rec.dupOf && !this.firstByHash.has(rec.hash)) {
+          this.firstByHash.set(rec.hash, rec.id);
+        }
         const n = Number.parseInt(rec.id.replace(/^IMG-/, ''), 10);
         if (Number.isFinite(n) && n > this.counter) this.counter = n;
       } catch {
@@ -298,21 +338,18 @@ export class ImageLibrary {
     }
   }
 
-  /** 追加一行;已存在的 id 覆盖写(登记表是小文件,直接整份重写更简单也更不容易坏) */
+  /** 原子覆写登记表（先写临时文件再换名，避免崩溃截断）。 */
   private persist(rec: ImageRecord): void {
+    const pending = `${this.registryPath}.${randomUUID()}.tmp`;
     try {
       const lines: string[] = [];
       for (const r of this.records.values()) lines.push(JSON.stringify(r));
-      writeFileSync(this.registryPath, lines.join('\n') + '\n');
+      writeFileSync(pending, lines.join('\n') + '\n');
+      renameSync(pending, this.registryPath);
     } catch (error) {
       this.log.warn('登记表写入失败', { err: String(error), id: rec.id });
+    } finally {
+      rmSync(pending, { force: true });
     }
   }
-}
-
-/** 扩展名过滤:只对看起来是图片的段登记。 */
-export function looksLikeImageUrl(url: string): boolean {
-  if (!url) return false;
-  const ext = extname(url.split('?')[0] ?? '').toLowerCase();
-  return ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].includes(ext);
 }

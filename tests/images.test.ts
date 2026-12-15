@@ -145,7 +145,12 @@ it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果',
   const ctx = {} as Parameters<typeof tool.handler>[1];
   const preview = await tool.handler({ image_id: second }, ctx);
   const original = await tool.handler({ image_id: second, original: true }, ctx);
-  expect(preview).toMatchObject({ blobs: [{ mime: 'image/png' }] });
+  expect(preview).toMatchObject({
+    blobs: [
+      { mime: 'image/png' },
+      { mime: 'application/octet-stream', name: 'IMG-2.gif' },
+    ],
+  });
   expect(original).toMatchObject({ blobs: [{ mime: 'image/gif' }] });
 });
 
@@ -218,6 +223,24 @@ describe('时限与幂等', () => {
     const later = await lib.resolve(id);
     expect(later.bytes?.byteLength).toBe(30);
     expect(calls).toBe(1);
+  });
+  it('内存字节缓存受容量上限约束，淘汰后仍可从盘读回', async () => {
+    const table: Record<string, Uint8Array> = {};
+    for (let i = 1; i <= 40; i += 1) {
+      table[`http://x/${i}.png`] = new Uint8Array([i, i + 1, i + 2, i + 3]);
+    }
+    const lib = makeLib({}, table);
+    const ids: string[] = [];
+    for (let i = 1; i <= 40; i += 1) {
+      const id = lib.register(`http://x/${i}.png`);
+      ids.push(id);
+      await lib.resolve(id);
+    }
+    const cacheSize = (lib as unknown as { bytesCache: Map<string, unknown> }).bytesCache.size;
+    expect(cacheSize).toBeLessThanOrEqual(32);
+    // 最早被淘汰的 IMG-1 仍能从磁盘读回原字节
+    const first = await lib.readBytes(ids[0]!);
+    expect(first?.bytes).toEqual(new Uint8Array([1, 2, 3, 4]));
   });
 });
 

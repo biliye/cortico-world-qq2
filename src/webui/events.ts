@@ -18,6 +18,10 @@ import { autoload, type QQConvNames } from './client.ts';
 const TYPE_LABEL: Record<string, string> = {
   'qq.message': '消息',
   'qq.self': '我',
+  'qq.digest': '摘要',
+  'qq.image': '图片',
+  'qq.file': '文件',
+  'qq.transcript': '语音',
   'qq.recall': '撤回',
   'qq.member': '成员',
   'qq.emoji': '表情',

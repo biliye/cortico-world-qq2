@@ -50,7 +50,7 @@ function enableSheet(ctx: WebUiPanelContext, st: QQGateState): HTMLElement {
   );
   card.body.appendChild(status);
   if (st.enabled && !st.connected) {
-    card.body.appendChild(ui.msgline('NapCat 未连接。', true));
+    card.body.appendChild(ui.msgline('协议端未连接。', true));
   }
   const actions = ui.actions();
   actions.append(ui.h('span', 'grow'), btn);
@@ -87,7 +87,7 @@ async function toggleEnabled(
 
 function connSheet(ctx: WebUiPanelContext, st: QQGateState): HTMLElement {
   const { ui } = ctx;
-  const card = ui.sheet({ title: '连接状态', en: 'NapCat ⇄ core' });
+  const card = ui.sheet({ title: '连接状态', en: 'OneBot ⇄ core' });
 
   const conn = !st.enabled
     ? '未启用'
@@ -123,9 +123,9 @@ function connSheet(ctx: WebUiPanelContext, st: QQGateState): HTMLElement {
 function napcatSheet(ctx: WebUiPanelContext, st: QQGateState): HTMLElement {
   const { ui } = ctx;
   const card = ui.sheet({
-    title: 'NapCat 连接',
-    en: '正向 WS + token',
-    desc: 'NapCat 需保持运行并登录 QQ，通过正向 WebSocket 连接。保存连接配置后重启进程。',
+    title: '协议端连接',
+    en: 'NapCat / SnowLuma · 正向 WS',
+    desc: '协议端（NapCat 或 SnowLuma）需保持运行并登录 QQ，通过正向 WebSocket 连接。保存连接配置后重启进程。',
   });
 
   const ws = ui.input({ value: st.wsUrl || '', placeholder: 'ws://127.0.0.1:3001' });
@@ -168,7 +168,7 @@ async function saveConnection(
   msg.textContent = '';
   msg.classList.remove('bad');
   const ok = await ctx.ui.confirm({
-    title: '保存 NapCat 连接并重启?',
+    title: '保存协议端连接并重启?',
     body: '保存连接配置后重启进程。',
   });
   if (!ok) return;

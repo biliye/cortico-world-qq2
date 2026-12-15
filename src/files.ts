@@ -97,7 +97,7 @@ function looksBinary(bytes: Uint8Array): boolean {
  *
  * 为什么不用扩展名判:`.txt` 可能是 GBK 也可能是二进制,`.log` 也可能是 gzip。
  */
-export function sniffText(bytes: Uint8Array, maxChars = 500_000): Sniff {
+export function sniffText(bytes: Uint8Array): Sniff {
   if (!bytes.length) return { kind: 'text', text: '', encoding: 'utf-8' };
 
   // 1. BOM
@@ -206,7 +206,7 @@ export class FileLibrary {
   private readonly dir: string;
   private readonly registryPath: string;
   private readonly deps: FileLibraryDeps;
-  private readonly log: Logger;
+  private log: Logger;
   private readonly records = new Map<string, FileRecord>();
   private readonly firstByHash = new Map<string, FileRecord>();
   private readonly inFlight = new Map<string, { result: Promise<FileOutcome>; retryFailed: boolean }>();
@@ -219,6 +219,10 @@ export class FileLibrary {
     this.registryPath = join(this.dir, 'registry.jsonl');
     mkdirSync(this.dir, { recursive: true });
     this.load();
+  }
+
+  setLogger(log: Logger): void {
+    this.log = log;
   }
 
   /** 登记一条(不下载)。编号从 `FILE-N` 走,与取图库同一个形状。 */
@@ -243,15 +247,6 @@ export class FileLibrary {
   /** 已渲染好的正文(异步事件用);还没解出来就是 undefined。 */
   rendered(id: string): string | undefined {
     return this.records.get(id)?.rendered;
-  }
-
-  /** 限时预取:时限内做完就把结论给出去,否则返回 null(调用方先占位,结果稍后另发)。 */
-  async precheckWithin(id: string, deadlineMs: number): Promise<string | null> {
-    const work = this.resolve(id);
-    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), Math.max(0, deadlineMs)));
-    const got = await Promise.race([work, timeout]);
-    if (got === null) return null;
-    return got.ok ? got.rendered : got.rendered; // 失败也把说明内联(她知道发生了什么)
   }
 
   /** 同编号共享在途下载。显式取原件可在预取失败后重试。 */

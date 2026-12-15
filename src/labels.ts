@@ -8,7 +8,8 @@
  * 控制台「清空取图库」会删掉整个 `qq-images/` 目录,标签不能跟着陪葬。
  * 清空后 `IMG-N` 归零,但标签、类别和 `mem:` 路径都还在。
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** 固定类别:她选的五个,英文键给人写参数,中文给人读。 */
@@ -209,6 +210,12 @@ export class LabelStore {
 
   private persist(): void {
     const lines = [...this.records.values()].map((rec) => JSON.stringify(rec));
-    writeFileSync(this.path, lines.join('\n') + (lines.length ? '\n' : ''));
+    const pending = `${this.path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(pending, lines.join('\n') + (lines.length ? '\n' : ''));
+      renameSync(pending, this.path);
+    } finally {
+      rmSync(pending, { force: true });
+    }
   }
 }

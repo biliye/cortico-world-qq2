@@ -12,10 +12,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PNG } from 'pngjs';
 import { LogBlobStore, withBlobLines } from 'cortico/core/blobs.ts';
 import { Core } from 'cortico/core/core.ts';
+import { JsonlEventStore } from 'cortico/core/event-store.ts';
 import { nullLogger } from 'cortico/core/util.ts';
 import type { EventEnvelope, Logger, PushOptions, WorldHost } from 'cortico/core/types.ts';
 import { functionCall, functionResult } from 'cortico/protocol/open-responses/context.ts';
 import { responsesInput } from 'cortico/providers/transport/responses-input.ts';
+import { listenForFetch } from './helpers/http-server.ts';
 import { MockNapCat } from './helpers/mock-napcat.ts';
 import { animatedGif, GIF_COLORS, GIF_HEIGHT, GIF_WIDTH } from './helpers/gif.ts';
 import { QQ2World } from '../src/world.ts';
@@ -35,10 +37,12 @@ class RecordingHost {
   readonly pushed: Recorded[] = [];
 
   readonly host: WorldHost;
+  private blobStore?: LogBlobStore;
 
-  constructor() {
+  constructor(dataDir?: string) {
     const log: Logger = nullLogger();
     const self = this;
+    this.blobStore = dataDir ? new LogBlobStore(dataDir) : undefined;
     this.host = {
       pushEvent: async (
         event: Parameters<WorldHost['pushEvent']>[0],
@@ -59,10 +63,17 @@ class RecordingHost {
       },
       drainPendingEvents: async () => [],
       modelFacts: { model: () => 'test', accepts: () => false, contextWindow: () => undefined },
-      blob: () => null,
+      blob: (handle: string) => self.blobStore?.read(handle) ?? null,
       reportUsage: () => {},
       log,
     } as unknown as WorldHost;
+  }
+
+  internBlobs(blobs: Array<{ bytes?: Uint8Array; mime?: string }> | undefined): string[] {
+    if (!this.blobStore || !blobs) return [];
+    return blobs
+      .filter((b): b is { bytes: Uint8Array; mime: string } => !!b.bytes && !!b.mime)
+      .map((b) => this.blobStore!.put(b.bytes, b.mime));
   }
 
   /** 最近一次 qq.message 推送的投递选项。 */
@@ -142,9 +153,7 @@ async function serveImage(png: Uint8Array): Promise<typeof imageServer> {
     }
     res.writeHead(404).end();
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
+  const port = await listenForFetch(server);
   return {
     url: (name: string) => `http://127.0.0.1:${port}/${name}`,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
@@ -181,8 +190,8 @@ async function boot(
     groupName: '深夜食堂',
   });
   const port = await mock.start();
-  host = new RecordingHost();
   dataDir = mkdtempSync(join(tmpdir(), 'qq2-live-'));
+  host = new RecordingHost(dataDir);
   mod = new QQ2World({
     wsUrl: `ws://127.0.0.1:${port}`,
     groups: [GROUP],
@@ -241,11 +250,916 @@ describe('群消息按模式投递(真回路)', () => {
     expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
   });
 
-  it('专注:同一条群消息变成 flush', async () => {
-    await reboot('focus');
+  it('旧配置 focus 平滑兼容为攒批（普通消息 debounce，被@ flush）', async () => {
+    await reboot('focus' as unknown as QQMode);
+    expect(mod.currentMode()).toBe('batch');
     mock.emitGroupMessage({ user_id: 111, text: '在吗' });
     await waitUntil(() => host.messageCount() === 1);
-    expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
+    expect(host.lastMessageOpts()).toEqual({ trigger: 'debounce' });
+  });
+
+  it('引用回复 bot 自己的消息（即使不带 @）在攒批/压缩/睡眠下都会立刻唤醒', async () => {
+    // 先让 bot 发一条消息进 knownMessages（isSelf=true）
+    await callTool('qq2_draft', { to: `group:${GROUP}`, text: '我先说一句' });
+    await callTool('qq2_confirm', { decision: 'send' });
+    const selfMid = mock.outbox.at(-1)!.message_id!;
+    // 再收一条别人的消息（isSelf=false）
+    const otherMid = mock.emitGroupMessage({ user_id: 111, text: '别人说的话' });
+    await waitUntil(() => host.messageCount() === 1);
+
+    for (const mode of ['batch', 'digest', 'sleep'] as const) {
+      mod.setMode(mode);
+      const before = host.messageCount();
+      mock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(selfMid) } },
+          { type: 'text', data: { text: '回你刚才那句' } },
+        ],
+      });
+      await waitUntil(() => host.messageCount() === before + 1);
+      expect(host.lastMessageOpts(), `reply self in ${mode}`).toEqual({ trigger: 'flush' });
+
+      // 引用回复别人的消息不算唤醒
+      mock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(otherMid) } },
+          { type: 'text', data: { text: '回别人的' } },
+        ],
+      });
+      await waitUntil(() => host.messageCount() === before + 2);
+      expect(host.lastMessageOpts(), `reply other in ${mode}`).toEqual(
+        mode === 'batch' ? { trigger: 'debounce' } : { deliver: false },
+      );
+    }
+  });
+
+  it('戳一戳 bot 自己在三档下都会立刻唤醒；戳别人按普通群事件处理', async () => {
+    for (const mode of ['batch', 'digest', 'sleep'] as const) {
+      mod.setMode(mode);
+      const before = host.pushed.filter((p) => p.event.type === 'qq.poke').length;
+      mock.emitPoke({ user_id: 111, target_id: SELF });
+      await waitUntil(() => host.pushed.filter((p) => p.event.type === 'qq.poke').length === before + 1);
+      const selfPoke = host.pushed.filter((p) => p.event.type === 'qq.poke').at(-1);
+      expect(selfPoke?.opts, `poke self in ${mode}`).toEqual({ trigger: 'flush' });
+      expect(selfPoke?.event.meta?.mention).toBe(true);
+
+      mock.emitPoke({ user_id: 111, target_id: 222 });
+      await waitUntil(() => host.pushed.filter((p) => p.event.type === 'qq.poke').length === before + 2);
+      const otherPoke = host.pushed.filter((p) => p.event.type === 'qq.poke').at(-1);
+      expect(otherPoke?.opts, `poke other in ${mode}`).toEqual(
+        mode === 'batch' ? undefined : { deliver: false },
+      );
+    }
+  });
+
+  it('私聊戳一戳按 sender_id 区分发起人：过滤自己回声，正常接收对方戳来', async () => {
+    // 1. SnowLuma 形状：bot 自己在私聊里戳自己 -> 回声过滤，不推送、不唤醒
+    mock.emitPoke({ user_id: PEER, sender_id: SELF, target_id: SELF, group_id: null });
+    // 2. bot 自己在私聊里戳对方 -> 回声过滤，不推送
+    mock.emitPoke({ user_id: PEER, sender_id: SELF, target_id: PEER, group_id: null });
+    // 3. 对方正常戳 bot -> 记为对方发起并 flush
+    mock.emitPoke({ user_id: PEER, sender_id: PEER, target_id: SELF, group_id: null });
+    await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.poke'));
+    await new Promise((r) => setTimeout(r, 80));
+    const pokes = host.pushed.filter((p) => p.event.type === 'qq.poke');
+    expect(pokes).toHaveLength(1);
+    expect(pokes[0]?.opts).toEqual({ trigger: 'flush' });
+    expect(pokes[0]?.event.senderKey).toBe(String(PEER));
+    expect(pokes[0]?.event.meta?.conv).toEqual({ kind: 'private', id: PEER });
+    expect(pokes[0]?.event.text).toContain(`${PEER}(${PEER})`);
+    expect(pokes[0]?.event.text).toContain('bot(你)');
+  });
+
+  it.each(['sleep', 'digest'] as const)('%s 下不带 @ 引用未入库的 bot 旧消息：立即投递新问题、发言人与慢附件，且不进摘要', async (mode) => {
+    await reboot(mode, undefined, 0, 0.005);
+    mock.setMockMsg(999, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: '明天见' } }],
+    });
+    mock.emitGroupMessage({
+      user_id: 111,
+      nickname: '张三',
+      segments: [
+        { type: 'reply', data: { id: '999' } },
+        { type: 'text', data: { text: '明天几点出发？' } },
+        { type: 'image', data: { url: imageServer.url('a.png') } },
+      ],
+    });
+    await waitUntil(() =>
+      host.pushed.some((p) => p.event.type === 'qq.message') &&
+      host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured') &&
+      host.pushed.some((p) => p.event.type === 'qq.image'),
+    );
+    const msgEv = host.pushed.find((p) => p.event.type === 'qq.message');
+    const replyEv = host.pushed.find((p) => p.event.type === 'qq.reply.uncaptured');
+    const imgEv = host.pushed.find((p) => p.event.type === 'qq.image');
+    // 原消息不因 get_msg 阻塞主链路，先按模式落库；异步确认引用 bot 后由 qq.reply.uncaptured 一并 flush 带出新问题与发言人
+    expect(msgEv?.opts).toEqual({ deliver: false });
+    expect(replyEv?.opts).toEqual({ trigger: 'flush' });
+    expect(replyEv?.event.text).toContain('明天见');
+    expect(replyEv?.event.text).toContain('张三(111)');
+    expect(replyEv?.event.text).toContain('明天几点出发？');
+    expect(imgEv?.opts).toEqual({ trigger: 'flush' });
+
+    // digest 模式下窗口到点也不应重复发一份摘要
+    if (mode === 'digest') {
+      await new Promise((r) => setTimeout(r, 450));
+      expect(digests()).toHaveLength(0);
+    }
+  });
+
+  it('bot 消息被贴表情后重启 World，不带 @ 引用它仍能正常唤醒', async () => {
+    const storeDir = mkdtempSync(join(tmpdir(), 'qq2-store-'));
+    try {
+      const store = new JsonlEventStore({ dataDir: storeDir, run: 'test-run', timezone: 'Asia/Shanghai' });
+      const makeStoreHost = () => {
+        const pushed: Recorded[] = [];
+        const h = {
+          pushEvent: async (event: Parameters<WorldHost['pushEvent']>[0], opts?: PushOptions) => {
+            const { blobs: _blobs, ...rest } = event;
+            const env = store.append({
+              ...rest,
+              origin: event.origin ?? 'external',
+              contextDelivery: opts?.deliver === false ? 'archive-only' : 'deliver',
+            });
+            pushed.push({ event: env, opts });
+            return env;
+          },
+          store,
+          drainPendingEvents: async () => [],
+          modelFacts: { model: () => 'test', accepts: () => false, contextWindow: () => undefined },
+          blob: () => null,
+          reportUsage: () => {},
+          log: nullLogger(),
+        } as unknown as WorldHost;
+        return { pushed, host: h };
+      };
+
+      const firstHost = makeStoreHost();
+      const firstWorld = new QQ2World({
+        wsUrl: `ws://127.0.0.1:${mock.port}`,
+        groups: [GROUP],
+        privates: [PEER],
+        token: '',
+        mode: 'sleep',
+      });
+      await firstWorld.start(firstHost.host);
+      await firstWorld.waitReady();
+      const draftTool = firstWorld.tools().find((t) => t.name === 'qq2_draft')!;
+      const confirmTool = firstWorld.tools().find((t) => t.name === 'qq2_confirm')!;
+      await draftTool.handler({ to: `group:${GROUP}`, text: '早安' }, {} as never);
+      await confirmTool.handler({ decision: 'send' }, {} as never);
+      const selfMid = mock.outbox.at(-1)!.message_id!;
+      // 同一条消息随后被贴表情
+      mock.emitEmojiLike({ message_id: selfMid, user_id: 111, emoji_id: '128077' });
+      await waitUntil(() => firstHost.pushed.some((p) => p.event.type === 'qq.emoji'));
+      await firstWorld.stop();
+
+      // 重启重建 World（从同一个 JsonlEventStore 恢复 knownMessages）
+      const secondHost = makeStoreHost();
+      const secondWorld = new QQ2World({
+        wsUrl: `ws://127.0.0.1:${mock.port}`,
+        groups: [GROUP],
+        privates: [PEER],
+        token: '',
+        mode: 'sleep',
+      });
+      await secondWorld.start(secondHost.host);
+      await secondWorld.waitReady();
+      mock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(selfMid) } },
+          { type: 'text', data: { text: '重启后回你' } },
+        ],
+      });
+      await waitUntil(() => secondHost.pushed.some((p) => p.event.type === 'qq.message'));
+      const hit = secondHost.pushed.find((p) => p.event.type === 'qq.message');
+      expect(hit?.opts).toEqual({ trigger: 'flush' });
+      expect(hit?.event.text).toContain('重启后回你');
+      await secondWorld.stop();
+    } finally {
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('换号重连且 get_login_info 尚未返回时，按新事件的 self_id 识别 @ 并过滤新号回声', async () => {
+    const switchMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: 5000, selfNickname: 'oldbot' });
+    const port = await switchMock.start();
+    const switchHost = new RecordingHost();
+    const switchWorld = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      mode: 'sleep',
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    try {
+      await switchWorld.start(switchHost.host);
+      await switchWorld.waitReady();
+
+      // 切到新账号 6000，暂缓 get_login_info，然后踢断旧连接触发重连
+      (switchMock.opts as { selfId: number }).selfId = 6000;
+      switchMock.holdLoginInfo = true;
+      switchMock.dropClients();
+      await waitUntil(() => switchMock.connected);
+
+      // 6000 自己发出的 @5000 回声：必须按 self_id=6000 过滤，绝不误触发 flush
+      switchMock.emitGroupMessage({
+        user_id: 6000,
+        segments: [
+          { type: 'at', data: { qq: '5000' } },
+          { type: 'text', data: { text: '这是新号自己的回声' } },
+        ],
+      });
+      // 群友 @6000：在睡眠下必须按 self_id=6000 命中并 flush
+      switchMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'at', data: { qq: '6000' } },
+          { type: 'text', data: { text: '找新号说话' } },
+        ],
+      });
+      await waitUntil(() => switchHost.messageCount() === 1);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(switchHost.messageCount()).toBe(1);
+      expect(switchHost.lastMessageOpts()).toEqual({ trigger: 'flush' });
+      expect(switchHost.pushed[0]?.event.text).toContain('找新号说话');
+      expect(switchHost.pushed[0]?.event.text).toContain('(你)');
+    } finally {
+      switchMock.releaseLoginInfo();
+      await switchWorld.stop();
+      await switchMock.close();
+    }
+  });
+
+  it.each(['sleep', 'digest'] as const)('%s 下慢 get_msg 晚于异步转写返回时：转写随引用确认一起 flush，引用他人则保持不投递', async (mode) => {
+    await reboot(mode, undefined, 0, 0.05);
+    mock.setMockMsg(999, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: 'bot 旧消息' } }],
+    });
+    mock.setMockMsg(998, {
+      sender: { user_id: 333, nickname: '路人' },
+      message: [{ type: 'text', data: { text: '别人旧消息' } }],
+    });
+    mock.transcribeVoice = () => '语音里的补充细节';
+    mock.holdGetMsg = true;
+    try {
+      // 1. 引用 bot 旧消息 + 多段语音（fetch_ptt_text 快于 get_msg 完成）
+      mock.emitGroupMessage({
+        user_id: 111,
+        nickname: '张三',
+        segments: [
+          { type: 'reply', data: { id: '999' } },
+          { type: 'text', data: { text: '听下这段语音' } },
+          { type: 'record', data: { file: 'a.amr' } },
+          { type: 'record', data: { file: 'b.amr' } },
+        ],
+      });
+      await waitUntil(() => mock.transcriptionRequests.length >= 1);
+      await new Promise((r) => setTimeout(r, 80));
+      // get_msg 尚未返回时，异步转写应等待判定，不能抢先按 deliver:false 丢掉
+      expect(host.pushed.some((p) => p.event.type === 'qq.transcript')).toBe(false);
+
+      mock.releaseGetMsg();
+      await waitUntil(() =>
+        host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured') &&
+        host.pushed.some((p) => p.event.type === 'qq.transcript'),
+      );
+      const replyEv = host.pushed.find((p) => p.event.type === 'qq.reply.uncaptured');
+      const transcriptEv = host.pushed.find((p) => p.event.type === 'qq.transcript');
+      expect(replyEv?.opts).toEqual({ trigger: 'flush' });
+      expect(replyEv?.event.text).toContain('bot 旧消息');
+      expect(replyEv?.event.text).toContain('听下这段语音');
+      expect(transcriptEv?.opts).toEqual({ trigger: 'flush' });
+      expect(transcriptEv?.event.text).toContain('语音里的补充细节');
+
+      if (mode === 'digest') {
+        mod.setMode('batch');
+        await new Promise((r) => setTimeout(r, 50));
+        expect(digests()).toHaveLength(0);
+        mod.setMode('digest');
+      }
+
+      // 2. 反例：引用他人旧消息 + 多段语音 -> get_msg 返回非 bot 后，转写保持 deliver:false
+      const beforeTranscripts = host.pushed.filter((p) => p.event.type === 'qq.transcript').length;
+      const beforeReqCount = mock.transcriptionRequests.length;
+      mock.emitGroupMessage({
+        user_id: 222,
+        nickname: '李四',
+        segments: [
+          { type: 'reply', data: { id: '998' } },
+          { type: 'record', data: { file: 'c.amr' } },
+          { type: 'record', data: { file: 'd.amr' } },
+        ],
+      });
+      await waitUntil(() => mock.transcriptionRequests.length > beforeReqCount);
+      await new Promise((r) => setTimeout(r, 60));
+      mock.releaseGetMsg();
+      await waitUntil(() => host.pushed.filter((p) => p.event.type === 'qq.transcript').length === beforeTranscripts + 1);
+      const otherTranscript = host.pushed.filter((p) => p.event.type === 'qq.transcript').at(-1);
+      expect(otherTranscript?.opts).toEqual({ deliver: false });
+    } finally {
+      mock.holdGetMsg = false;
+      mock.releaseGetMsg();
+      mock.transcribeVoice = undefined;
+    }
+  });
+
+  it('私聊与攒批模式下引用未入库 bot 消息，不在 qq.reply.uncaptured 里重复新问题正文', async () => {
+    mod.setMode('batch');
+    mock.setMockMsg(997, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: '历史原文' } }],
+    });
+    mock.holdGetMsg = true;
+    try {
+      // 1. 群攒批模式下引用未入库 bot 消息
+      mock.emitGroupMessage({
+        user_id: 111,
+        nickname: '张三',
+        segments: [
+          { type: 'reply', data: { id: '997' } },
+          { type: 'text', data: { text: '只出现一次的群问题' } },
+        ],
+      });
+      await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.message' && p.event.text.includes('只出现一次的群问题')));
+      mock.releaseGetMsg();
+      await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured'));
+      const groupMsg = host.pushed.find((p) => p.event.type === 'qq.message' && p.event.text.includes('只出现一次的群问题'));
+      const groupReply = host.pushed.find((p) => p.event.type === 'qq.reply.uncaptured');
+      expect(groupMsg?.opts).toEqual({ trigger: 'debounce' });
+      expect(groupReply?.opts).toEqual({ trigger: 'flush' });
+      expect(groupReply?.event.text).toContain('历史原文');
+      expect(groupReply?.event.text).not.toContain('只出现一次的群问题');
+
+      // 2. 私聊引用未入库 bot 消息
+      const beforeReplies = host.pushed.filter((p) => p.event.type === 'qq.reply.uncaptured').length;
+      mock.emitPrivateMessage({
+        user_id: PEER,
+        nickname: '好友',
+        segments: [
+          { type: 'reply', data: { id: '997' } },
+          { type: 'text', data: { text: '只出现一次的私聊问题' } },
+        ],
+      });
+      await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.message' && p.event.text.includes('只出现一次的私聊问题')));
+      mock.releaseGetMsg();
+      await waitUntil(() => host.pushed.filter((p) => p.event.type === 'qq.reply.uncaptured').length === beforeReplies + 1);
+      const privMsg = host.pushed.find((p) => p.event.type === 'qq.message' && p.event.text.includes('只出现一次的私聊问题'));
+      const privReply = host.pushed.filter((p) => p.event.type === 'qq.reply.uncaptured').at(-1);
+      expect(privMsg?.opts).toEqual({ trigger: 'debounce' });
+      expect(privReply?.event.text).toContain('历史原文');
+      expect(privReply?.event.text).not.toContain('只出现一次的私聊问题');
+    } finally {
+      mock.holdGetMsg = false;
+      mock.releaseGetMsg();
+    }
+  });
+
+  it('慢 get_msg 不阻塞其他会话的私聊，也不阻塞同群里的直接 @', async () => {
+    mod.setMode('sleep');
+    mock.holdGetMsg = true;
+    try {
+      // 两条慢 get_msg 的群引用回复同时在途
+      mock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'reply', data: { id: '991' } },
+          { type: 'text', data: { text: '慢引用1' } },
+        ],
+      });
+      mock.emitGroupMessage({
+        user_id: 112,
+        segments: [
+          { type: 'reply', data: { id: '992' } },
+          { type: 'text', data: { text: '慢引用2' } },
+        ],
+      });
+      // 紧接着发一条私聊和一条同群直接 @，都不应被上面的 get_msg 卡住
+      const t0 = Date.now();
+      mock.emitPrivateMessage({ user_id: PEER, nickname: '好友', text: '私聊急事' });
+      mock.emitGroupMessage({
+        user_id: 113,
+        segments: [
+          { type: 'at', data: { qq: String(SELF) } },
+          { type: 'text', data: { text: '同群急事' } },
+        ],
+      });
+      await waitUntil(
+        () =>
+          host.pushed.some((p) => p.event.type === 'qq.message' && p.event.text.includes('私聊急事')) &&
+          host.pushed.some((p) => p.event.type === 'qq.message' && p.event.text.includes('同群急事')),
+        1000,
+      );
+      expect(Date.now() - t0).toBeLessThan(500);
+      const privEv = host.pushed.find((p) => p.event.type === 'qq.message' && p.event.text.includes('私聊急事'));
+      const atEv = host.pushed.find((p) => p.event.type === 'qq.message' && p.event.text.includes('同群急事'));
+      expect(privEv?.opts).toEqual({ trigger: 'debounce' });
+      expect(atEv?.opts).toEqual({ trigger: 'flush' });
+    } finally {
+      mock.holdGetMsg = false;
+      mock.releaseGetMsg();
+    }
+  });
+
+  it('换号重连后，引用旧号发过的已入库消息不会误唤醒新号；引用新号消息正常唤醒', async () => {
+    const switchMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: 5000, selfNickname: 'oldbot' });
+    const port = await switchMock.start();
+    const switchHost = new RecordingHost();
+    const switchWorld = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      mode: 'sleep',
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    try {
+      await switchWorld.start(switchHost.host);
+      await switchWorld.waitReady();
+      const draftTool = switchWorld.tools().find((t) => t.name === 'qq2_draft')!;
+      const confirmTool = switchWorld.tools().find((t) => t.name === 'qq2_confirm')!;
+
+      // 旧号 5000 发一条群消息
+      await draftTool.handler({ to: `group:${GROUP}`, text: '旧号说的话' }, {} as never);
+      await confirmTool.handler({ decision: 'send' }, {} as never);
+      const oldMid = switchMock.outbox.at(-1)!.message_id!;
+
+      // 切到新号 6000 并重连完成身份初始化
+      (switchMock.opts as { selfId: number }).selfId = 6000;
+      (switchMock.opts as { selfNickname: string }).selfNickname = 'newbot';
+      switchMock.dropClients();
+      await waitUntil(() => switchMock.connected);
+      await switchWorld.waitReady();
+
+      // 群友引用旧号 5000 的消息（不带 @）：不应误唤醒新号 6000
+      switchMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'reply', data: { id: String(oldMid) } },
+          { type: 'text', data: { text: '回旧号' } },
+        ],
+      });
+      await waitUntil(() => switchHost.pushed.some((p) => p.event.text.includes('回旧号')));
+      const replyOld = switchHost.pushed.find((p) => p.event.text.includes('回旧号'));
+      expect(replyOld?.opts).toEqual({ deliver: false });
+
+      // 新号 6000 发一条群消息，群友引用它（不带 @）：应正常 flush 唤醒
+      await draftTool.handler({ to: `group:${GROUP}`, text: '新号说的话' }, {} as never);
+      await confirmTool.handler({ decision: 'send' }, {} as never);
+      const newMid = switchMock.outbox.at(-1)!.message_id!;
+      switchMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'reply', data: { id: String(newMid) } },
+          { type: 'text', data: { text: '回新号' } },
+        ],
+      });
+      await waitUntil(() => switchHost.pushed.some((p) => p.event.text.includes('回新号')));
+      const replyNew = switchHost.pushed.find((p) => p.event.text.includes('回新号'));
+      expect(replyNew?.opts).toEqual({ trigger: 'flush' });
+    } finally {
+      await switchWorld.stop();
+      await switchMock.close();
+    }
+  });
+
+  it('换号重连且 get_login_info 未返回时发送的消息按当前连接确认账号记作者，后续引用正常唤醒', async () => {
+    const switchMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: 5000, selfNickname: 'oldbot' });
+    const port = await switchMock.start();
+    const switchHost = new RecordingHost();
+    const switchWorld = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      mode: 'sleep',
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    try {
+      await switchWorld.start(switchHost.host);
+      await switchWorld.waitReady();
+
+      // 切到 6000 重连并暂缓 get_login_info
+      (switchMock.opts as { selfId: number }).selfId = 6000;
+      (switchMock.opts as { selfNickname: string }).selfNickname = 'newbot';
+      switchMock.holdLoginInfo = true;
+      switchMock.dropClients();
+      await waitUntil(() => switchMock.connected);
+
+      // 群友 @6000 唤醒后，bot 趁 get_login_info 尚未返回发出消息
+      switchMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'at', data: { qq: '6000' } },
+          { type: 'text', data: { text: '在吗新号' } },
+        ],
+      });
+      await waitUntil(() => switchHost.pushed.some((p) => p.event.text.includes('在吗新号')));
+
+      const draftTool = switchWorld.tools().find((t) => t.name === 'qq2_draft')!;
+      const confirmTool = switchWorld.tools().find((t) => t.name === 'qq2_confirm')!;
+      await draftTool.handler({ to: `group:${GROUP}`, text: '在的，刚切号' }, {} as never);
+      await confirmTool.handler({ decision: 'send' }, {} as never);
+      const sentMid = switchMock.outbox.at(-1)!.message_id!;
+      const selfEv = switchHost.pushed.find((p) => p.event.type === 'qq.self');
+      expect(selfEv?.event.senderKey).toBe('6000');
+      expect(selfEv?.event.meta?.user_id).toBe(6000);
+
+      // 放行 get_login_info 后，群友不带 @ 引用该消息 -> 必须 flush 唤醒
+      switchMock.holdLoginInfo = false;
+      switchMock.releaseLoginInfo();
+      await switchWorld.waitReady();
+
+      switchMock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(sentMid) } },
+          { type: 'text', data: { text: '回刚切号那条' } },
+        ],
+      });
+      await waitUntil(() => switchHost.pushed.some((p) => p.event.text.includes('回刚切号那条')));
+      const hit = switchHost.pushed.find((p) => p.event.text.includes('回刚切号那条'));
+      expect(hit?.opts).toEqual({ trigger: 'flush' });
+    } finally {
+      switchMock.holdLoginInfo = false;
+      switchMock.releaseLoginInfo();
+      await switchWorld.stop();
+      await switchMock.close();
+    }
+  });
+
+  it('首次连接 get_login_info 未返回前发出的消息，回包后直接引用与重启后靠 get_msg 补判都能唤醒', async () => {
+    const storeDir = mkdtempSync(join(tmpdir(), 'qq2-first-send-'));
+    const slowMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: 6000, selfNickname: 'bot' });
+    slowMock.holdLoginInfo = true;
+    const port = await slowMock.start();
+    const store = new JsonlEventStore({ dataDir: storeDir, run: 'test-run', timezone: 'Asia/Shanghai' });
+    const makeStoreHost = () => {
+      const pushed: Recorded[] = [];
+      const h = {
+        pushEvent: async (event: Parameters<WorldHost['pushEvent']>[0], opts?: PushOptions) => {
+          const { blobs: _blobs, ...rest } = event;
+          const env = store.append({
+            ...rest,
+            origin: event.origin ?? 'external',
+            contextDelivery: opts?.deliver === false ? 'archive-only' : 'deliver',
+          });
+          pushed.push({ event: env, opts });
+          return env;
+        },
+        store,
+        drainPendingEvents: async () => [],
+        modelFacts: { model: () => 'test', accepts: () => false, contextWindow: () => undefined },
+        blob: () => null,
+        reportUsage: () => {},
+        log: nullLogger(),
+      } as unknown as WorldHost;
+      return { pushed, host: h };
+    };
+
+    const firstHost = makeStoreHost();
+    const firstWorld = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      mode: 'sleep',
+    });
+    const startPromise = firstWorld.start(firstHost.host);
+    try {
+      await waitUntil(() => slowMock.connected);
+      const draftTool = firstWorld.tools().find((t) => t.name === 'qq2_draft')!;
+      const confirmTool = firstWorld.tools().find((t) => t.name === 'qq2_confirm')!;
+      // 首次连接、尚未收到任何事件也尚未拿到 get_login_info 时发消息
+      await draftTool.handler({ to: `group:${GROUP}`, text: '抢先问好' }, {} as never);
+      await confirmTool.handler({ decision: 'send' }, {} as never);
+      const sentMid = slowMock.outbox.at(-1)!.message_id!;
+      const selfEv = firstHost.pushed.find((p) => p.event.type === 'qq.self');
+      expect(selfEv?.event.senderKey).toBe('self');
+      expect(selfEv?.event.meta?.user_id).toBeUndefined();
+
+      // 放行登录回包后，同连接内引用应直接命中并 flush
+      slowMock.holdLoginInfo = false;
+      slowMock.releaseLoginInfo();
+      await startPromise;
+      await firstWorld.waitReady();
+
+      slowMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'reply', data: { id: String(sentMid) } },
+          { type: 'text', data: { text: '回首次发的消息' } },
+        ],
+      });
+      await waitUntil(() => firstHost.pushed.some((p) => p.event.text.includes('回首次发的消息')));
+      expect(firstHost.pushed.find((p) => p.event.text.includes('回首次发的消息'))?.opts).toEqual({ trigger: 'flush' });
+      await firstWorld.stop();
+
+      // 重启后从 store 恢复（qq.self 当初没有数字 user_id），靠 get_msg 补判作者仍能唤醒
+      slowMock.setMockMsg(sentMid, {
+        sender: { user_id: 6000, nickname: 'bot' },
+        message: [{ type: 'text', data: { text: '抢先问好' } }],
+      });
+      const secondHost = makeStoreHost();
+      const secondWorld = new QQ2World({
+        wsUrl: `ws://127.0.0.1:${port}`,
+        groups: [GROUP],
+        privates: [PEER],
+        token: '',
+        mode: 'sleep',
+      });
+      await secondWorld.start(secondHost.host);
+      await secondWorld.waitReady();
+      slowMock.emitGroupMessage({
+        user_id: 222,
+        nickname: '小红',
+        segments: [
+          { type: 'reply', data: { id: String(sentMid) } },
+          { type: 'text', data: { text: '重启后补判引用' } },
+        ],
+      });
+      await waitUntil(() => secondHost.pushed.some((p) => p.event.type === 'qq.reply.uncaptured'));
+      const wakeEv = secondHost.pushed.find((p) => p.event.type === 'qq.reply.uncaptured');
+      expect(wakeEv?.opts).toEqual({ trigger: 'flush' });
+      expect(wakeEv?.event.text).toContain('重启后补判引用');
+      await secondWorld.stop();
+    } finally {
+      slowMock.holdLoginInfo = false;
+      slowMock.releaseLoginInfo();
+      await startPromise.catch(() => {});
+      await slowMock.close();
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('压缩窗口先结算或切回攒批时，待判定的引用不进摘要，确认引用 bot 后只投递一次', async () => {
+    await reboot('digest', undefined, 0, 0.005);
+    mock.setMockMsg(996, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: 'bot 旧消息' } }],
+    });
+    mock.holdGetMsg = true;
+    try {
+      // 1. 窗口到期先结算：普通消息正常出摘要，待判定引用不重复出现在摘要里
+      mock.emitGroupMessage({ user_id: 111, nickname: '甲', text: '先开窗的普通消息' });
+      mock.emitGroupMessage({
+        user_id: 222,
+        nickname: '乙',
+        segments: [
+          { type: 'reply', data: { id: '996' } },
+          { type: 'text', data: { text: '窗口结算后才确认的问题' } },
+        ],
+      });
+      await waitUntil(() => digests().length === 1, 2000);
+      expect(digests()[0]?.event.text).toContain('先开窗的普通消息');
+      expect(digests()[0]?.event.text).not.toContain('窗口结算后才确认的问题');
+
+      mock.releaseGetMsg();
+      await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured'));
+      const deliveredContaining = host.pushed.filter(
+        (p) => p.opts?.deliver !== false && p.event.text.includes('窗口结算后才确认的问题'),
+      );
+      expect(deliveredContaining).toHaveLength(1);
+      expect(deliveredContaining[0]?.opts).toEqual({ trigger: 'flush' });
+
+      // 2. 查询期间从 digest 切到 batch：同样只在确认引用 bot 时投递一次
+      const beforeDigests = digests().length;
+      mock.emitGroupMessage({ user_id: 111, nickname: '甲', text: '另一条普通消息' });
+      mock.emitGroupMessage({
+        user_id: 222,
+        nickname: '乙',
+        segments: [
+          { type: 'reply', data: { id: '996' } },
+          { type: 'text', data: { text: '切攒批后才确认的问题' } },
+        ],
+      });
+      await waitUntil(() => host.pushed.some((p) => p.event.text.includes('切攒批后才确认的问题')));
+      mod.setMode('batch');
+      await waitUntil(() => digests().length === beforeDigests + 1);
+      expect(digests().at(-1)?.event.text).toContain('另一条普通消息');
+      expect(digests().at(-1)?.event.text).not.toContain('切攒批后才确认的问题');
+
+      mock.releaseGetMsg();
+      await waitUntil(() =>
+        host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured' && p.event.text.includes('切攒批后才确认的问题')),
+      );
+      const delivered2 = host.pushed.filter(
+        (p) => p.opts?.deliver !== false && p.event.text.includes('切攒批后才确认的问题'),
+      );
+      expect(delivered2).toHaveLength(1);
+      expect(delivered2[0]?.opts).toEqual({ trigger: 'flush' });
+    } finally {
+      mock.holdGetMsg = false;
+      mock.releaseGetMsg();
+    }
+  });
+
+  it('压缩模式下引用未入库 bot 消息后立即撤回：不唤醒回答被撤回内容，且撤回通知留在摘要里', async () => {
+    await reboot('digest', undefined, 0, 0.05);
+    mock.setMockMsg(995, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: 'bot 原话' } }],
+    });
+    mock.holdGetMsg = true;
+    try {
+      const recalledMid = mock.emitGroupMessage({
+        user_id: 111,
+        nickname: '张三',
+        segments: [
+          { type: 'reply', data: { id: '995' } },
+          { type: 'text', data: { text: '发错了马上撤回' } },
+        ],
+      });
+      await waitUntil(() => host.pushed.some((p) => p.event.text.includes('发错了马上撤回')));
+      // 群友立刻撤回这条消息，随后 get_msg 才返回
+      mock.emitRecall(recalledMid, { user_id: 111 });
+      await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.recall'));
+
+      mock.releaseGetMsg();
+      await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured'));
+      await new Promise((r) => setTimeout(r, 80));
+
+      // 不应把已撤回的新问题当作待回答请求 flush 唤醒
+      const flushWithRecalled = host.pushed.filter(
+        (p) => p.opts?.trigger === 'flush' && p.event.text.includes('发错了马上撤回'),
+      );
+      expect(flushWithRecalled).toHaveLength(0);
+
+      // 切到攒批结算摘要：撤回通知必须完好保留在摘要中
+      mod.setMode('batch');
+      await waitUntil(() => digests().length === 1);
+      expect(digests()[0]?.event.text).toContain('[撤回]');
+      expect(digests()[0]?.event.text).toContain(`#${recalledMid}`);
+      expect(digests()[0]?.event.text).not.toContain('发错了马上撤回');
+    } finally {
+      mock.holdGetMsg = false;
+      mock.releaseGetMsg();
+    }
+  });
+
+  it('睡眠下等待 get_msg 期间切回攒批：引用他人的转写与引用补查仍只落库，引用自己的仍能唤醒', async () => {
+    await reboot('sleep', undefined, 0, 0.05);
+    mock.setMockMsg(994, {
+      sender: { user_id: 333, nickname: '路人' },
+      message: [{ type: 'text', data: { text: '别人的旧消息' } }],
+    });
+    mock.setMockMsg(993, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: 'bot 的旧消息' } }],
+    });
+    mock.holdGetMsg = true;
+    try {
+      // 1. 反例：睡眠下引用他人旧消息 + 多段语音，转写完成后切回 batch，再放行 get_msg -> 全部仅落库
+      mock.transcribeVoice = () => '睡眠期间的普通语音';
+      mock.emitGroupMessage({
+        user_id: 111,
+        nickname: '张三',
+        segments: [
+          { type: 'reply', data: { id: '994' } },
+          { type: 'record', data: { file: 's1.amr' } },
+          { type: 'record', data: { file: 's2.amr' } },
+        ],
+      });
+      await waitUntil(() => mock.transcriptionRequests.length >= 1);
+      await new Promise((r) => setTimeout(r, 60));
+      mod.setMode('batch');
+      mock.releaseGetMsg();
+      await waitUntil(() =>
+        host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured' && p.event.text.includes('别人的旧消息')) &&
+        host.pushed.some((p) => p.event.type === 'qq.transcript' && p.event.text.includes('睡眠期间的普通语音')),
+      );
+      const otherReply = host.pushed.find((p) => p.event.type === 'qq.reply.uncaptured' && p.event.text.includes('别人的旧消息'));
+      const otherTranscript = host.pushed.find((p) => p.event.type === 'qq.transcript' && p.event.text.includes('睡眠期间的普通语音'));
+      expect(otherReply?.opts).toEqual({ deliver: false });
+      expect(otherTranscript?.opts).toEqual({ deliver: false });
+
+      // 2. 正例：睡眠下引用 bot 旧消息 + 多段语音，转写完成后切回 batch，再放行 get_msg -> 照常 flush 唤醒
+      mod.setMode('sleep');
+      const beforeReq = mock.transcriptionRequests.length;
+      mock.transcribeVoice = () => '睡眠期间找你的语音';
+      mock.emitGroupMessage({
+        user_id: 222,
+        nickname: '李四',
+        segments: [
+          { type: 'reply', data: { id: '993' } },
+          { type: 'text', data: { text: '醒醒帮我看下' } },
+          { type: 'record', data: { file: 's3.amr' } },
+          { type: 'record', data: { file: 's4.amr' } },
+        ],
+      });
+      await waitUntil(() => mock.transcriptionRequests.length > beforeReq);
+      await new Promise((r) => setTimeout(r, 60));
+      mod.setMode('batch');
+      mock.releaseGetMsg();
+      await waitUntil(() =>
+        host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured' && p.event.text.includes('bot 的旧消息')) &&
+        host.pushed.some((p) => p.event.type === 'qq.transcript' && p.event.text.includes('睡眠期间找你的语音')),
+      );
+      const selfReply = host.pushed.find((p) => p.event.type === 'qq.reply.uncaptured' && p.event.text.includes('bot 的旧消息'));
+      const selfTranscript = host.pushed.find((p) => p.event.type === 'qq.transcript' && p.event.text.includes('睡眠期间找你的语音'));
+      expect(selfReply?.opts).toEqual({ trigger: 'flush' });
+      expect(selfReply?.event.text).toContain('醒醒帮我看下');
+      expect(selfTranscript?.opts).toEqual({ trigger: 'flush' });
+    } finally {
+      mock.holdGetMsg = false;
+      mock.releaseGetMsg();
+      mock.transcribeVoice = undefined;
+    }
+  });
+
+  it('身份初始化未完成前收到 @ 仍能借 OneBot self_id 识别并立即唤醒，且丢弃自己回声', async () => {
+    const slowMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: SELF, selfNickname: 'bot' });
+    slowMock.holdLoginInfo = true;
+    const port = await slowMock.start();
+    const slowHost = new RecordingHost();
+    const slowDir = mkdtempSync(join(tmpdir(), 'qq2-slow-'));
+    const slowMod = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      dataDir: slowDir,
+      mode: 'sleep',
+    });
+    const startPromise = slowMod.start(slowHost.host);
+    try {
+      await waitUntil(() => slowMock.connected);
+      // 自己回声（尚未拿到 get_login_info 也应靠 self_id 过滤）
+      slowMock.emitGroupMessage({ user_id: SELF, text: '自己的回声' });
+      // 别人 @ 她（应靠 self_id 命中并立即 flush）
+      slowMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'at', data: { qq: ` ${SELF} ` } },
+          { type: 'text', data: { text: '快醒醒' } },
+        ],
+      });
+      await waitUntil(() => slowHost.messageCount() === 1);
+      expect(slowHost.lastMessageOpts()).toEqual({ trigger: 'flush' });
+      expect(slowHost.pushed[0]?.event.text).toContain('(你)');
+      expect(slowHost.pushed[0]?.event.text).toContain('快醒醒');
+    } finally {
+      slowMock.releaseLoginInfo();
+      await startPromise;
+      await slowMod.stop();
+      await slowMock.close();
+      rmSync(slowDir, { recursive: true, force: true });
+    }
+  });
+
+  it('睡眠下被 @ 带慢图片与转发时，延迟补发的 qq.image / qq.forward 也继承唤醒不被吞掉', async () => {
+    await reboot('sleep', undefined, 0);
+    mock.setMockForward('fwd-1', [
+      { sender: { user_id: 111, nickname: '甲' }, content: [{ type: 'text', data: { text: '转发正文' } }] },
+    ]);
+    mock.emitGroupMessage({
+      user_id: 111,
+      segments: [
+        { type: 'at', data: { qq: String(SELF) } },
+        { type: 'image', data: { url: imageServer.url('a.png') } },
+        { type: 'forward', data: { id: 'fwd-1' } },
+      ],
+    });
+    await waitUntil(() =>
+      host.pushed.some((p) => p.event.type === 'qq.image') &&
+      host.pushed.some((p) => p.event.type === 'qq.forward'),
+    );
+    const imgEv = host.pushed.find((p) => p.event.type === 'qq.image');
+    const fwdEv = host.pushed.find((p) => p.event.type === 'qq.forward');
+    expect(imgEv?.opts).toEqual({ trigger: 'flush' });
+    expect(fwdEv?.opts).toEqual({ trigger: 'flush' });
+  });
+
+  it('JSON 分享卡片保留来源、标题与链接，不再只剩 prompt', async () => {
+    const cardJson = JSON.stringify({
+      prompt: '[分享]示例文章',
+      meta: {
+        news: {
+          tag: '哔哩哔哩',
+          title: '测试视频标题',
+          jumpUrl: 'https://www.bilibili.com/video/BV1test',
+          preview: 'https://example.com/cover.jpg',
+        },
+      },
+    });
+    mock.emitGroupMessage({
+      user_id: 111,
+      segments: [{ type: 'json', data: { data: cardJson } }],
+    });
+    await waitUntil(() => host.messageCount() === 1);
+    const text = String(lastMessage().text);
+    expect(text).toContain('来源:哔哩哔哩');
+    expect(text).toContain('标题:测试视频标题');
+    expect(text).toContain('链接:https://www.bilibili.com/video/BV1test');
   });
 
   it('睡眠:群消息仍然交给 core 落库,但只落库不投递', async () => {
@@ -290,9 +1204,233 @@ describe('群消息按模式投递(真回路)', () => {
     expect(host.lastMessageOpts()).toEqual({ trigger: 'debounce' });
   });
 
-  it('睡眠也管住群里的其他事件(戳一戳同样是只落库)', async () => {
+  it.each(['sleep', 'digest', 'batch'] as const)('%s 下私聊的语音、引用和合并转发补发照常投递', async (mode) => {
+    mod.setMode(mode);
+    mock.transcribeVoice = () => '私聊语音正文';
+    mock.setMockMsg(99, { sender: { user_id: SELF }, message: '私聊引用原文' });
+    mock.setMockForward('fwd', [
+      { sender: { user_id: 111 }, content: [{ type: 'text', data: { text: '转发正文' } }] },
+    ]);
+    mock.emitPrivateMessage({ user_id: PEER, segments: [
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    mock.emitPrivateMessage({ user_id: PEER, segments: [{ type: 'reply', data: { id: '99' } }] });
+    mock.emitPrivateMessage({ user_id: PEER, segments: [{ type: 'forward', data: { id: 'fwd' } }] });
+
+    for (const [type, text] of [
+      ['qq.transcript', '私聊语音正文'],
+      ['qq.reply.uncaptured', '私聊引用原文'],
+      ['qq.forward', '转发正文'],
+    ]) {
+      await waitUntil(() => host.pushed.some(p => p.event.type === type));
+      const entry = host.pushed.find(p => p.event.type === type)!;
+      expect(entry.event.text).toContain(text);
+      expect(entry.event.meta?.conv).toEqual({ kind: 'private', id: PEER });
+      expect(entry.opts?.deliver).not.toBe(false);
+    }
+  });
+
+  it('睡眠时收到的群语音和排队消息在切回攒批后仍仅落库，点名照常唤醒', async () => {
+    mod.setMode('sleep');
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'record', data: { file: 'a.amr' } }] });
+    mock.emitGroupMessage({ user_id: 111, text: '已排队' });
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'at', data: { qq: SELF } }] });
+    // 同一条 WS 上随后收到的通知不经过消息队列，确认前三条均已入队。
+    mock.emitPoke({ user_id: 111, target_id: 222 });
+    await waitUntil(() => !!finish && host.pushed.some(p => p.event.type === 'qq.poke'));
+    mod.setMode('batch');
+    finish('普通群语音');
+    await waitUntil(() => host.messageCount() === 3);
+    const msgs = host.pushed.filter(p => p.event.type === 'qq.message');
+    expect(msgs[0]!.event.text).toContain('普通群语音');
+    expect(msgs.map(p => p.opts)).toEqual([{ deliver: false }, { deliver: false }, { trigger: 'flush' }]);
+  });
+
+  it.each([1, 2])('直接 @ 后撤回，%i 段语音转写完成时不再唤醒', async (count) => {
+    mod.setMode('sleep');
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    const id = mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'at', data: { qq: SELF } },
+      ...Array.from({ length: count }, (_, i) => ({ type: 'record', data: { file: i + '.amr' } })),
+    ] });
+    // 单段等待内联，多段先发占位再补转写。
+    await waitUntil(() => !!finish && (count === 1 || host.messageCount() === 1));
+    if (count === 2) expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
+    mock.emitRecall(id, { user_id: 111 });
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.recall'));
+    finish('已撤回的内容');
+    const type = count === 1 ? 'qq.message' : 'qq.transcript';
+    await waitUntil(() => host.pushed.some(p => p.event.type === type));
+    const entry = host.pushed.find(p => p.event.type === type)!;
+    expect(entry.event.text).toContain('已撤回的内容');
+    expect(entry.event.meta?.mention).toBeUndefined();
+    expect(entry.opts).toEqual({ deliver: false });
+  });
+
+  it('登录号无效时已在等待的 waitReady 不会提前成功', async () => {
+    await mod.stop();
+    mock.opts.selfId = 0;
+    const start = mod.start(host.host);
+    const waiting = expect(mod.waitReady(500)).rejects.toThrow('等待WS就绪超时');
+    await Promise.all([start, waiting]);
+  });
+
+  it('登录号可用于点名，但 waitReady 要等群资料完成，旧连接不能覆盖新身份', async () => {
+    await mod.stop();
+    mock.holdGroupInfo = true;
+    const start = mod.start(host.host);
+    await waitUntil(() => mock.pendingGroupInfo === 1);
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'at', data: { qq: SELF } }] });
+    await waitUntil(() => host.messageCount() === 1);
+    expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
+    await expect(mod.waitReady(100)).rejects.toThrow('等待WS就绪超时');
+    mock.opts.selfId = 6000;
+    mock.opts.selfCard = '新名片';
+    mock.dropClients();
+    await start;
+    await waitUntil(() => mock.pendingGroupInfo === 2);
+    const ready = mod.waitReady();
+    mock.releaseGroupInfo();
+    await ready;
+    expect(mod.getConnection()).toMatchObject({ selfId: 6000, groups: [{ id: GROUP, card: '新名片' }] });
+  });
+
+  it('换号登录回包前，文件回录与合并转发只认新连接观察到的账号', async () => {
+    mock.opts.selfId = 6000;
+    mock.holdLoginInfo = true;
+    mock.dropClients();
+    await waitUntil(() => mock.connected && mod.getConnection().connected);
+    const [file] = host.internBlobs([{ bytes: Buffer.from('hello'), mime: 'text/plain' }]);
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'unknown-account' } };
+    await callTool('qq2_draft', { to: `group:${GROUP}`, file, filename: 'unknown.txt' });
+    expect(await callTool('qq2_confirm', { decision: 'send' })).toContain('桥确认');
+    const unknown = host.pushed.find(p => p.event.type === 'qq.self')!.event;
+    expect(unknown.senderKey).toBe('self');
+    expect(unknown.meta?.user_id).toBeUndefined();
+    expect(unknown.meta?.sender_name).toBeUndefined();
+
+    mock.setMockForward('switch', [
+      { sender: { user_id: SELF, nickname: '旧号' }, content: '之前' },
+      { sender: { user_id: 6000, nickname: '新号' }, content: '现在' },
+    ]);
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'forward', data: { id: 'switch' } }] });
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.forward'));
+    const text = host.pushed.find(p => p.event.type === 'qq.forward')!.event.text;
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'new-account' } };
+    await callTool('qq2_draft', { to: `group:${GROUP}`, file, filename: 'test.txt' });
+    expect(await callTool('qq2_confirm', { decision: 'send' })).toContain('桥确认');
+    const sent = host.pushed.find(p => p.event.meta?.file_id === 'new-account')!.event;
+    expect(sent.senderKey).toBe('6000');
+    expect(sent.meta?.user_id).toBe(6000);
+    expect(sent.meta?.sender_name).toBeUndefined();
+    expect(text).toContain('旧号(5000): 之前');
+    expect(text).toContain('你(6000): 现在');
+    expect(mod.getConnection()).toMatchObject({ selfId: 6000, nickname: '' });
+    expect(mod.envPromptVars()['qq.identity']).toContain('6000');
+
+    const queries: unknown[] = [];
+    host.host.store.range = query => {
+      queries.push(query);
+      return [];
+    };
+    mock.setMockForward('recover', [{
+      sender: { user_id: PEER }, content: '对方原文', message_type: 'private', time: 1700000000,
+    }]);
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'forward', data: { id: 'recover' } }] });
+    await waitUntil(() => host.pushed.filter(p => p.event.type === 'qq.forward').length === 2);
+    expect(queries).toContainEqual(expect.objectContaining({ senderKey: '6000' }));
+  });
+
+  it.each(['sleep', 'digest', 'batch'] as const)('攒批下引用 bot，转写完成时模式已变为 %s', async mode => {
+    mock.holdGetMsg = true;
+    mock.setMockMsg(99, { sender: { user_id: SELF }, message: '旧消息' });
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'reply', data: { id: '99' } },
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    await waitUntil(() => !!finish && host.messageCount() === 1);
+    mod.setMode(mode);
+    finish('语音补充');
+    const transcript = () => host.pushed.find(p => p.event.type === 'qq.transcript');
+    if (mode === 'batch') await waitUntil(() => !!transcript());
+    else {
+      // 让转写回包先发出，用同一 WS 上的下一条私聊确认客户端已处理该回包。
+      await new Promise<void>(resolve => setImmediate(resolve));
+      mock.emitPrivateMessage({ user_id: PEER, segments: [{ type: 'text', data: { text: '同步' } }] });
+      await waitUntil(() => host.messageCount() === 2);
+      expect(transcript()).toBeUndefined();
+    }
+    mock.releaseGetMsg();
+    await waitUntil(() => !!transcript() && host.pushed.some(p => p.event.type === 'qq.reply.uncaptured'));
+    if (mode === 'batch') expect(transcript()!.opts?.deliver).not.toBe(false);
+    else expect(transcript()!.opts).toEqual({ trigger: 'flush' });
+  });
+
+  it.each(['丢弃', '结算'] as const)('压缩窗口%s后切回攒批，转写跟随原消息', async action => {
+    mod.setMode('digest');
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    await waitUntil(() => !!finish && host.messageCount() === 1);
+    if (action === '结算') mod.setMode('batch');
+    mod.setMode('sleep');
+    mod.setMode('batch');
+    finish('迟到的转写');
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.transcript'));
+    const transcript = host.pushed.find(p => p.event.type === 'qq.transcript')!;
+    expect(transcript.opts?.deliver === false).toBe(action === '丢弃');
+    expect(digests()).toHaveLength(action === '丢弃' ? 0 : 1);
+  });
+
+  it.each([SELF, PEER])('丢弃压缩窗口后查到引用作者 %s，仅引用 bot 可唤醒', async author => {
+    mod.setMode('digest');
+    mock.holdGetMsg = true;
+    mock.setMockMsg(99, { sender: { user_id: author }, message: '旧消息' });
+    mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'reply', data: { id: '99' } },
+      { type: 'text', data: { text: '稍后才能判定' } },
+    ] });
+    await waitUntil(() => host.messageCount() === 1);
+    mod.setMode('sleep');
+    mod.setMode('batch');
+    mock.holdGetMsg = false;
+    mock.releaseGetMsg();
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.reply.uncaptured'));
+    const reply = host.pushed.find(p => p.event.type === 'qq.reply.uncaptured')!;
+    expect(reply.opts).toEqual(author === SELF ? { trigger: 'flush' } : { deliver: false });
+    expect(digests()).toHaveLength(0);
+  });
+
+  it('私聊引用已知 bot 消息不对转写强制 flush', async () => {
+    await callTool('qq2_draft', { to: `private:${PEER}`, text: '私聊原文' });
+    await callTool('qq2_confirm', { decision: 'send' });
+    mock.transcribeVoice = () => '私聊补充';
+    mock.emitPrivateMessage({ user_id: PEER, segments: [
+      { type: 'reply', data: { id: String(mock.outbox.at(-1)!.message_id) } },
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.transcript'));
+    for (const p of host.pushed.filter(p => p.event.type !== 'qq.self')) {
+      expect(p.opts?.deliver).not.toBe(false);
+      expect(p.opts?.trigger).not.toBe('flush');
+      expect(p.event.meta?.mention).toBeUndefined();
+    }
+  });
+
+  it('睡眠也管住群里的其他普通事件(别人互戳同样是只落库)', async () => {
     await reboot('sleep');
-    mock.emitPoke({ user_id: 111, target_id: SELF });
+    mock.emitPoke({ user_id: 111, target_id: 222 });
     await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.poke'));
     const poke = host.pushed.find((p) => p.event.type === 'qq.poke');
     expect(poke?.opts).toEqual({ deliver: false });
@@ -430,6 +1568,7 @@ async function expectBinaryHandoff(world: QQ2World, id: string, filename: string
   const args = { attachment_id: id };
   const attachment = await tool.handler(args, {} as never);
   if (typeof attachment === 'string') throw new Error(attachment);
+  if (!attachment.blobs?.length) throw new Error(attachment.text);
   const logBlobs = new LogBlobStore(dataDir);
   const refs = Core.prototype.internBlobs.call({ logBlobs }, attachment.blobs)!;
   expect(refs).toEqual([expect.objectContaining({ handle: expect.stringMatching(/^log:.*\.bin$/), name: filename })]);
@@ -458,8 +1597,11 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     emit(1);
     await waitUntil(() => events().length === 1);
     const ev = events()[0]!.event as unknown as Record<string, unknown>;
-    const [blob] = blobsOf(ev);
+    const [blob, origBlob] = blobsOf(ev);
     expect(blob?.mime).toBe('image/png');
+    expect(origBlob?.mime).toBe('application/octet-stream');
+    expect(origBlob?.name).toBe('IMG-1.gif');
+    expect(Buffer.from(origBlob!.bytes!)).toEqual(animatedGif());
     expect(String(ev.text)).toContain('GIF 九宫图');
     const png = PNG.sync.read(Buffer.from(blob!.bytes!));
     const gap = 3;
@@ -468,6 +1610,18 @@ describe('取图(真回路:真 HTTP 图床)', () => {
       const offset = 4 * (Math.floor(slot / 3) * (GIF_HEIGHT + gap) * png.width + (slot % 3) * (GIF_WIDTH + gap));
       expect(png.data.readUIntBE(offset, 3)).toBe(GIF_COLORS[Math.round(slot * 10 / 8)]);
     }
+
+    // 原 GIF 的二进制 log: 句柄可以直接交给 qq2_draft 发真动图（不再因 octet-stream 被拒）
+    const handles = host.internBlobs(blobsOf(ev));
+    const origHandle = handles[1]!;
+    expect(origHandle).toMatch(/^log:.*\.bin$/);
+    const stagedGif = String(await callTool('qq2_draft', { to: `group:${GROUP}`, image: origHandle }));
+    expect(stagedGif).toContain(`will send image: ${origHandle}`);
+    const sentGif = String(await callTool('qq2_confirm', { decision: 'send' }));
+    expect(sentGif).toContain('[桥确认');
+    const sentImgSeg = (mock.outbox.at(-1)?.params.message as Array<{ type: string; data?: { file?: string } }>)
+      .find((s) => s.type === 'image');
+    expect(sentImgSeg?.data?.file).toBe(`base64://${animatedGif().toString('base64')}`);
 
     emit(2);
     await waitUntil(() => events().length === 2);
@@ -483,9 +1637,13 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     expect(previews).toHaveLength(1);
     expect(readFileSync(join(store, previews[0]!))).toEqual(Buffer.from(blob!.bytes!));
     const retrieved = await callTool('qq2_get_image', { image_id: 'IMG-2' }) as Record<string, unknown>;
+    expect(blobsOf(retrieved)).toHaveLength(2);
     expect(blobsOf(retrieved)[0]?.mime).toBe('image/png');
     expect(Buffer.from(blobsOf(retrieved)[0]!.bytes!)).toEqual(Buffer.from(blob!.bytes!));
+    expect(blobsOf(retrieved)[1]?.mime).toBe('application/octet-stream');
+    expect(Buffer.from(blobsOf(retrieved)[1]!.bytes!)).toEqual(animatedGif());
     const original = await callTool('qq2_get_image', { image_id: 'IMG-2', original: true }) as Record<string, unknown>;
+    expect(blobsOf(original)).toHaveLength(1);
     expect(blobsOf(original)[0]?.mime).toBe('image/gif');
     expect(Buffer.from(blobsOf(original)[0]!.bytes!)).toEqual(animatedGif());
 
@@ -716,7 +1874,10 @@ describe('按编号取回旧图(真回路:真的从盘上读那份字节)', () =
     const rebuilt = readFileSync(join(store, preview!));
     expect(outcome).toMatchObject({
       text: expect.stringContaining('original=true'),
-      blobs: [{ mime: 'image/png', bytes: rebuilt }],
+      blobs: [
+        { mime: 'image/png', bytes: rebuilt },
+        { mime: 'application/octet-stream', name: 'IMG-1.gif', bytes: new Uint8Array(animatedGif()) },
+      ],
     });
     expect(rebuilt).toEqual(Buffer.from(blobsOf(lastMessage())[0]!.bytes!));
   });
