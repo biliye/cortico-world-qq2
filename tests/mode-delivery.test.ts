@@ -1205,6 +1205,81 @@ describe('群消息按模式投递(真回路)', () => {
     expect(host.lastMessageOpts()).toEqual({ trigger: 'debounce' });
   });
 
+  it.each(['sleep', 'digest', 'batch'] as const)('%s 下私聊的语音、引用和合并转发补发照常投递', async (mode) => {
+    mod.setMode(mode);
+    mock.transcribeVoice = () => '私聊语音正文';
+    mock.setMockMsg(99, { sender: { user_id: SELF }, message: '私聊引用原文' });
+    mock.setMockForward('fwd', [
+      { sender: { user_id: 111 }, content: [{ type: 'text', data: { text: '转发正文' } }] },
+    ]);
+    mock.emitPrivateMessage({ user_id: PEER, segments: [
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    mock.emitPrivateMessage({ user_id: PEER, segments: [{ type: 'reply', data: { id: '99' } }] });
+    mock.emitPrivateMessage({ user_id: PEER, segments: [{ type: 'forward', data: { id: 'fwd' } }] });
+
+    for (const [type, text] of [
+      ['qq.transcript', '私聊语音正文'],
+      ['qq.reply.uncaptured', '私聊引用原文'],
+      ['qq.forward', '转发正文'],
+    ]) {
+      await waitUntil(() => host.pushed.some(p => p.event.type === type));
+      const entry = host.pushed.find(p => p.event.type === type)!;
+      expect(entry.event.text).toContain(text);
+      expect(entry.event.meta?.conv).toEqual({ kind: 'private', id: PEER });
+      expect(entry.opts?.deliver).not.toBe(false);
+    }
+  });
+
+  it('睡眠时收到的群语音和排队消息在切回攒批后仍仅落库，点名照常唤醒', async () => {
+    mod.setMode('sleep');
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'record', data: { file: 'a.amr' } }] });
+    mock.emitGroupMessage({ user_id: 111, text: '已排队' });
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'at', data: { qq: SELF } }] });
+    // 同一条 WS 上随后收到的通知不经过消息队列，确认前三条均已入队。
+    mock.emitPoke({ user_id: 111, target_id: 222 });
+    await waitUntil(() => !!finish && host.pushed.some(p => p.event.type === 'qq.poke'));
+    mod.setMode('batch');
+    finish('普通群语音');
+    await waitUntil(() => host.messageCount() === 3);
+    const msgs = host.pushed.filter(p => p.event.type === 'qq.message');
+    expect(msgs[0]!.event.text).toContain('普通群语音');
+    expect(msgs.map(p => p.opts)).toEqual([{ deliver: false }, { deliver: false }, { trigger: 'flush' }]);
+  });
+
+  it.each([1, 2])('直接 @ 后撤回，%i 段语音转写完成时不再唤醒', async (count) => {
+    mod.setMode('sleep');
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    const id = mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'at', data: { qq: SELF } },
+      ...Array.from({ length: count }, (_, i) => ({ type: 'record', data: { file: i + '.amr' } })),
+    ] });
+    // 单段等待内联，多段先发占位再补转写。
+    await waitUntil(() => !!finish && (count === 1 || host.messageCount() === 1));
+    if (count === 2) expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
+    mock.emitRecall(id, { user_id: 111 });
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.recall'));
+    finish('已撤回的内容');
+    const type = count === 1 ? 'qq.message' : 'qq.transcript';
+    await waitUntil(() => host.pushed.some(p => p.event.type === type));
+    const entry = host.pushed.find(p => p.event.type === type)!;
+    expect(entry.event.text).toContain('已撤回的内容');
+    expect(entry.event.meta?.mention).toBeUndefined();
+    expect(entry.opts).toEqual({ deliver: false });
+  });
+
+  it('登录号无效时已在等待的 waitReady 不会提前成功', async () => {
+    await mod.stop();
+    mock.opts.selfId = 0;
+    const start = mod.start(host.host);
+    const waiting = expect(mod.waitReady(500)).rejects.toThrow('等待WS就绪超时');
+    await Promise.all([start, waiting]);
+  });
+
   it('睡眠也管住群里的其他普通事件(别人互戳同样是只落库)', async () => {
     await reboot('sleep');
     mock.emitPoke({ user_id: 111, target_id: 222 });

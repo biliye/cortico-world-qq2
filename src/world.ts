@@ -423,6 +423,7 @@ export const QQ2_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
 
 /** `host.pushEvent` 的入参;包装器只改 opts,不动事件本身。 */
 type PushedEvent = Parameters<WorldHost['pushEvent']>[0];
+type PushFollowUp = (event: Pick<PushedEvent, 'type' | 'text' | 'meta' | 'blobs'>) => ReturnType<WorldHost['pushEvent']>;
 
 /**
  * 包装器在「压缩挡」里要回调 World 的那一下:把这条并进窗口账本。
@@ -1559,10 +1560,12 @@ export class QQ2World implements World {
    * 单条消息内部出错不冲垮后续消息——记录日志,链继续往下走。
    */
   private enqueueMessage(msg: OneBotGroupMessage, conv: Conv): void {
+    // 睡眠时收到的普通群消息不能因排队或下载期间切换模式而补投。
+    const arrivedAsleep = conv.kind === 'group' && this.currentMode() === 'sleep';
     const key = `${conv.kind}:${conv.id}`;
     const prev = this.convChains.get(key) ?? Promise.resolve();
     const next = prev
-      .then(() => this.handleMessage(msg, conv))
+      .then(() => this.handleMessage(msg, conv, arrivedAsleep))
       .catch((e) => {
         this.log.error('消息处理异常', { err: String(e), conv });
       });
@@ -1572,7 +1575,7 @@ export class QQ2World implements World {
     });
   }
 
-  private async handleMessage(msg: OneBotGroupMessage, conv: Conv): Promise<void> {
+  private async handleMessage(msg: OneBotGroupMessage, conv: Conv, arrivedAsleep: boolean): Promise<void> {
     const host = this.host!;
     const idn = this.driver?.identity;
     const selfId = this.resolveSelfId(msg);
@@ -1780,29 +1783,21 @@ export class QQ2World implements World {
         }
       }
     }
-    // 记录本条消息首次推送时的模式与是否被压下（睡眠/压缩下为 true，私聊/攒批下为 false）：
-    // - 只在确实被压下时才由异步引用结果补带原正文，避免私聊和攒批重复投递同一问题；
-    // - 源自睡眠且最终未命中唤醒时，即使期间模式切回攒批，迟到的补发也保持仅落库；
-    // - 压缩模式下待判定的引用先仅落库、暂不进摘要账本，避免窗口先结算后再被引用唤醒重复投递。
-    const modeAtArrival = this.currentMode();
-    const messageSuppressed = !planDelivery(modeAtArrival, conv, { mention: mentionedSelf }).deliver;
-    const deferPendingReply = messageSuppressed && !!replyLookup;
-    // 共享唤醒状态：若异步 get_msg 确认引用的是 bot 自己，延迟补发事件统一继承唤醒；
-    // 若源自睡眠模式（或随后已撤回）且最终未唤醒，archiveOnly=true 锁定迟到补发仅落库。
+    // 仅群聊可能被压下。待判定的引用暂不进摘要，确认引用自己时再连同正文唤醒。
+    const mode = arrivedAsleep ? 'sleep' : this.currentMode();
+    const plan = planDelivery(mode, conv, { mention: mentionedSelf });
+    const deferredMode = !plan.deliver && replyLookup ? mode : undefined;
+    const recalled = this.isRecalled(conv, msg.message_id);
     const wakeState = {
-      mentioned: mentionedSelf,
-      archiveOnly: modeAtArrival === 'sleep' && !mentionedSelf && !replyLookup,
+      mentioned: mentionedSelf && !recalled,
+      archiveOnly: recalled || (!plan.deliver && mode === 'sleep'),
     };
-    const currentMentionMeta = (): Record<string, unknown> =>
-      wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
-    const currentFollowUpOpts = (): PushOptions | undefined =>
-      wakeState.mentioned ? { trigger: 'flush' } : wakeState.archiveOnly ? { deliver: false } : undefined;
     // 私聊照常合批;群里被@或引用回复她时立即投递
     const trigger = conv.kind === 'group' && wakeState.mentioned ? 'flush' as const : 'debounce' as const;
     const messageRef = {
       conv,
       message_id: msg.message_id,
-      ...currentMentionMeta(),
+      ...(wakeState.mentioned ? { [MENTION_META_KEY]: true } : {}),
     };
     const msgEvent: PushedEvent = {
       type: 'qq.message',
@@ -1819,7 +1814,7 @@ export class QQ2World implements World {
     };
     const env = await host.pushEvent(
       msgEvent,
-      deferPendingReply ? { deliver: false } : { trigger },
+      wakeState.archiveOnly || deferredMode ? { deliver: false } : { trigger },
     );
     this.knownMessages.set(String(msg.message_id), { conv, ts: env.ts, senderId: String(msg.user_id) });
 
@@ -1833,15 +1828,24 @@ export class QQ2World implements World {
           triggeringText: text,
           triggeringBlobs: blobs,
           deferredMsgEvent: msgEvent,
-          modeAtArrival,
-          messageSuppressed,
-          deferPendingReply,
+          deferredMode,
           isUncaptured: isUncapturedReply,
           knownReply: knownReplyInConv ? knownReply : undefined,
           wakeState,
         })
       : Promise.resolve();
-    const waitFollowUpGate = deferPendingReply ? replyGate : Promise.resolve();
+    // 所有补发共用同一判定。撤回可能在原消息投递后、补发完成前到达，优先于点名。
+    const pushFollowUp: PushFollowUp = async (event) => {
+      if (deferredMode) await replyGate;
+      const archiveOnly = wakeState.archiveOnly || this.isRecalled(conv, msg.message_id);
+      const mention = !archiveOnly && wakeState.mentioned;
+      return host.pushEvent({
+        ...event,
+        ts: nowIso(this.timezone),
+        source: EVENT_SOURCE,
+        meta: { ...event.meta, conv, ...(mention ? { [MENTION_META_KEY]: true } : {}) },
+      }, archiveOnly ? { deliver: false } : mention ? { trigger: 'flush' } : undefined);
+    };
 
     // 图片:回填所属消息号,被动识图(理解闭合后作为qq.vision事件延迟到达)。
     // 已经被上面的去重预判内联进消息本身的图,不用再走这条异步路径。
@@ -1867,15 +1871,12 @@ export class QQ2World implements World {
                   if (orig) eventBlobs.push(gifOriginalAttachment(img.id, orig.buffer, this.vision!.filename(img.id)));
                 }
               }
-              await waitFollowUpGate;
-              return host.pushEvent({
+              return pushFollowUp({
                 type: 'qq.vision',
-                ts: nowIso(this.timezone),
-                source: EVENT_SOURCE,
                 text: got?.preview ? withNote(text, GIF_PREVIEW_NOTE) : text,
-                meta: { ...visionMeta, conv, ...currentMentionMeta() },
+                meta: visionMeta,
                 ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
-              }, currentFollowUpOpts());
+              });
             }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
           });
         }
@@ -1888,7 +1889,7 @@ export class QQ2World implements World {
       collected.forEach((img, i) => {
         this.images!.attachMessage(img.id, msg.message_id);
         if (imageResults[i]) return;
-        void this.images!.resolve(img.id).then(async (got) => {
+        void this.images!.resolve(img.id).then((got) => {
           const isDup = !!got.record.dupOf;
           const newAndOk = !isDup && !got.record.failedReason;
           const attach = attachAllowed && !isDup ? (got.preview ?? got.bytes) : undefined;
@@ -1902,15 +1903,12 @@ export class QQ2World implements World {
               eventBlobs.push(gifOriginalAttachment(img.id, got.bytes, this.images!.filename(img.id)));
             }
           }
-          await waitFollowUpGate;
-          return host.pushEvent({
+          return pushFollowUp({
             type: 'qq.image',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
             text,
-            meta: { conv, message_id: msg.message_id, image_id: img.id, ...currentMentionMeta() },
+            meta: { message_id: msg.message_id, image_id: img.id },
             ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
-          }, currentFollowUpOpts());
+          });
         }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       });
     }
@@ -1919,7 +1917,7 @@ export class QQ2World implements World {
     const forwardSeg = msg.message.find((s) => s.type === 'forward');
     if (forwardSeg) {
       const resId = String(forwardSeg.data?.id ?? '');
-      if (resId) this.lookupForward(resId, conv, msg.message_id, wakeState, waitFollowUpGate);
+      if (resId) this.lookupForward(resId, msg.message_id, pushFollowUp);
     }
 
     // 文件/语音**没赶上时限**的:先让消息本身出去,内容稍后作为单独事件到达
@@ -1929,30 +1927,22 @@ export class QQ2World implements World {
       if (!files) break;
       void files
         .resolve(id)
-        .then(async (got) => {
-          await waitFollowUpGate;
-          return host.pushEvent({
-            type: 'qq.file',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
-            text: got.rendered,
-            meta: { conv, message_id: msg.message_id, file_id: id, ...currentMentionMeta() },
-          }, currentFollowUpOpts());
-        })
+        .then((got) => pushFollowUp({
+          type: 'qq.file',
+          text: got.rendered,
+          meta: { message_id: msg.message_id, file_id: id },
+        }))
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
     if (voice && transcript === null) {
       void voice
-        .then(async (got) => {
-          await waitFollowUpGate;
+        .then((got) => {
           const result = recordCount > 1 ? `[本条消息含多段语音，转写对应的语音段未知] ${got}` : got;
-          return host.pushEvent({
+          return pushFollowUp({
             type: 'qq.transcript',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
             text: `${heading} ${result}`,
-            meta: { conv, message_id: msg.message_id, ...currentMentionMeta() },
-          }, currentFollowUpOpts());
+            meta: { message_id: msg.message_id },
+          });
         })
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
@@ -2057,9 +2047,7 @@ export class QQ2World implements World {
       triggeringText: string;
       triggeringBlobs: BlobInput[];
       deferredMsgEvent: PushedEvent;
-      modeAtArrival: QQMode;
-      messageSuppressed: boolean;
-      deferPendingReply: boolean;
+      deferredMode?: QQMode;
       isUncaptured: boolean;
       knownReply?: { conv: Conv; ts: string; senderId?: string };
       wakeState: { mentioned: boolean; archiveOnly: boolean };
@@ -2076,9 +2064,10 @@ export class QQ2World implements World {
       const wake = !recalled && (ctx.wakeState.mentioned || (isSelfReply && ctx.conv.kind === 'group'));
       if (wake) {
         ctx.wakeState.mentioned = true;
+        ctx.wakeState.archiveOnly = false;
         // 仅当原消息此前确实被模式压下（睡眠/压缩）且确认引用了 bot 自己，
         // 才在立即投递中补带原消息正文与附件；私聊/攒批不重复正文。
-        const includeTriggering = ctx.messageSuppressed && isSelfReply && ctx.conv.kind === 'group';
+        const includeTriggering = ctx.deferredMode !== undefined;
         const baseText = ctx.isUncaptured
           ? res.ok
             ? `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${res.name}${res.uid !== undefined ? `(${res.uid})` : ''}: ${res.body}`
@@ -2103,10 +2092,9 @@ export class QQ2World implements World {
       // 未命中唤醒（引用他人 / 查询失败 / 原消息在查询期间已被撤回）：
       // 1) 若原消息已撤回或源自睡眠模式，锁定本条及迟到补发仅落库，不因期间切到攒批而漏投；
       // 2) 若原消息源自压缩模式且未撤回，按当前模式补进摘要或随已切出的攒批结算，绝不误删撤回通知。
-      const forceArchiveOnly = recalled || ctx.modeAtArrival === 'sleep';
-      if (forceArchiveOnly) {
+      if (recalled) {
         ctx.wakeState.archiveOnly = true;
-      } else if (ctx.deferPendingReply && ctx.modeAtArrival === 'digest') {
+      } else if (ctx.deferredMode === 'digest') {
         const nowMode = this.currentMode();
         if (nowMode === 'sleep') {
           ctx.wakeState.archiveOnly = true;
@@ -2369,23 +2357,14 @@ export class QQ2World implements World {
    */
   private lookupForward(
     resId: string,
-    conv: Conv,
     ofMessageId: number | string,
-    wakeState: { mentioned: boolean; archiveOnly?: boolean } = { mentioned: false },
-    waitGate: Promise<void> = Promise.resolve(),
+    pushFollowUp: PushFollowUp,
   ): void {
     const host = this.host;
     const driver = this.driver;
     if (!host || !driver) return;
     void driver.callApi('get_forward_msg', { message_id: resId }).then(
-      async (data) => {
-        await waitGate;
-        const mentionMeta = wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
-        const pushOpts: PushOptions | undefined = wakeState.mentioned
-          ? { trigger: 'flush' }
-          : wakeState.archiveOnly
-            ? { deliver: false }
-            : undefined;
+      (data) => {
         const sink: ForwardImageSink = { images: [], skipped: 0 };
         const nodes = this.forwardMessages(data).flatMap((m) => this.expandForwardNodes(m, 0, sink));
         const collapsed = this.forwardIdentityCollapsed(nodes);
@@ -2410,32 +2389,21 @@ export class QQ2World implements World {
         const header = collapsed
           ? `[系统] #${ofMessageId} 引用的转发消息展开如下(里面的发言人身份没能取到,可能是多个人在说话):`
           : `[系统] #${ofMessageId} 引用的转发消息展开如下:`;
-        host.pushEvent({
+        pushFollowUp({
           type: 'qq.forward',
-          ts: nowIso(this.timezone),
-          source: EVENT_SOURCE,
           text: `${header}\n${body}`,
-          meta: { conv, forward_id: resId, ...mentionMeta },
-        }, pushOpts)
+          meta: { forward_id: resId },
+        })
           // 正文先出去;图的字节随后在后台取回(编号已给她,要的时候用 qq2_get_image)
           .then(() => this.prefetchForwardImages(sink.images))
           .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       },
-      async (err) => {
-        await waitGate;
-        const mentionMeta = wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
-        const pushOpts: PushOptions | undefined = wakeState.mentioned
-          ? { trigger: 'flush' }
-          : wakeState.archiveOnly
-            ? { deliver: false }
-            : undefined;
-        host.pushEvent({
+      (err) => {
+        pushFollowUp({
           type: 'qq.forward',
-          ts: nowIso(this.timezone),
-          source: EVENT_SOURCE,
           text: `[系统] #${ofMessageId} 转发的消息没能展开:${err instanceof Error ? err.message : String(err)}`,
-          meta: { conv, forward_id: resId, ...mentionMeta },
-        }, pushOpts).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
+          meta: { forward_id: resId },
+        }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       },
     );
   }

@@ -288,8 +288,11 @@ export class OneBotDriver {
           settle();
           return;
         }
-        if (!identityOk) this.scheduleIdentityRetry(ws);
-        for (const cb of [...this.readyCbs]) cb();
+        if (identityOk) {
+          for (const cb of [...this.readyCbs]) cb();
+        } else {
+          this.scheduleIdentityRetry(ws);
+        }
         settle();
       })();
     });
