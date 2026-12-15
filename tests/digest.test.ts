@@ -49,6 +49,34 @@ describe('DigestLedger', () => {
     expect(snap.entries[0]!.body).toBe('第2条');
     expect(snap.droppedOldest).toBe(2);
   });
+
+  it('removeMessage 只删指定会话的 qq.message，保留同消息号的撤回通知与其他群消息', () => {
+    const ledger = new DigestLedger();
+    ledger.push({
+      type: 'qq.message',
+      ts: '2026-10-19T12:00:00+08:00',
+      text: '#5001 [群「深夜食堂」 12:00] 甲(111): 原消息',
+      meta: { conv: G1, sender_name: '甲', message_id: 5001 },
+    }, G1, 1_000);
+    ledger.push({
+      type: 'qq.recall',
+      ts: '2026-10-19T12:00:01+08:00',
+      text: '[群「深夜食堂」 12:00] 甲(111) 撤回了一条消息(#5001)',
+      meta: { conv: G1, message_id: 5001 },
+    }, G1, 2_000);
+    ledger.push({
+      type: 'qq.message',
+      ts: '2026-10-19T12:00:02+08:00',
+      text: '#5001 [群「另一个群」 12:00] 乙(222): 其他群同号消息',
+      meta: { conv: G2, sender_name: '乙', message_id: 5001 },
+    }, G2, 3_000);
+
+    expect(ledger.removeMessage(5001, G1)).toBe(true);
+    const snap = ledger.take(9_000);
+    expect(snap.entries).toHaveLength(2);
+    expect(snap.entries.some((e) => e.tag === '[撤回]' && e.conv.id === G1.id)).toBe(true);
+    expect(snap.entries.some((e) => e.body === '其他群同号消息' && e.conv.id === G2.id)).toBe(true);
+  });
 });
 
 describe('renderDigest', () => {

@@ -94,7 +94,17 @@ export class OneBotDriver {
   identity?: DriverIdentity;
   /** 当前这条连接是否已完成登录号查询；断线或新连上未查完时为 false */
   identityFresh = false;
+  /** 当前连接序号（每次建立新 WS 连接递增），用于区分跨连接缓存 */
+  connectionSeq = 0;
+  /** 当前连接收到的事件中观察到的 self_id（断线或重连时清空，绝不沿用旧连接） */
+  private observedSelfId?: number;
   connected = false;
+
+  /** 当前连接已确认的账号 QQ 号（只认本次连接的登录回包或事件 self_id，绝不沿用上次连接缓存）。 */
+  get confirmedSelfId(): number | undefined {
+    if (this.identityFresh && this.identity && this.identity.selfId > 0) return this.identity.selfId;
+    return this.observedSelfId;
+  }
 
   constructor(opts: OneBotDriverOptions) {
     this.opts = opts;
@@ -139,7 +149,7 @@ export class OneBotDriver {
 
   /** 等待连接就绪(已就绪则立即返回);超时reject。测试/联调辅助。 */
   waitReady(timeoutMs = 10000): Promise<void> {
-    if (this.connected && this.identity) return Promise.resolve();
+    if (this.connected && this.identityFresh && this.identity) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         remove();
@@ -171,6 +181,7 @@ export class OneBotDriver {
     this.ws = undefined;
     this.connected = false;
     this.identityFresh = false;
+    this.observedSelfId = undefined;
     if (ws) {
       ws.terminate();
     }
@@ -256,7 +267,9 @@ export class OneBotDriver {
         return;
       }
       this.connected = true;
+      this.connectionSeq += 1;
       this.identityFresh = false;
+      this.observedSelfId = undefined;
       this.backoffMs = this.opts.reconnectBaseMs ?? 1000;
       this.lastActivityMs = Date.now();
       this.startHeartbeat(ws);
@@ -305,6 +318,7 @@ export class OneBotDriver {
         this.ws = undefined;
         this.connected = false;
         this.identityFresh = false;
+        this.observedSelfId = undefined;
         this.rejectAllPending(new Error('WS连接已断开'));
         if (wasConnected) this.log.info('WS已断开');
       }
@@ -411,6 +425,7 @@ export class OneBotDriver {
       groups: sameAccount ? new Map(this.identity!.groups) : new Map(),
     };
     this.identityFresh = true;
+    this.observedSelfId = selfId;
 
     const groups = new Map<number, { groupName: string; card: string }>();
     for (const gid of this.groups) {
@@ -481,6 +496,10 @@ export class OneBotDriver {
 
     // 事件推送
     if (msg.post_type !== undefined) {
+      const sid = Number(msg.self_id);
+      if (Number.isFinite(sid) && sid > 0) {
+        this.observedSelfId = sid;
+      }
       for (const cb of this.eventCbs) {
         try {
           cb(msg as OneBotEvent);

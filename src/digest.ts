@@ -35,7 +35,9 @@ export const DIGEST_RENDER_DEFAULTS = {
 /** 一条被压成行的账本记录。 */
 export interface DigestEntry {
   conv: Conv;
-  /** 关联的平台消息号（如存在），用于晚到的引用判定将其移出摘要避免重复投递。 */
+  /** 原始事件类型（如 `qq.message` / `qq.recall`），按消息号清理时只删消息不误删通知。 */
+  eventType?: string;
+  /** 关联的平台消息号（如存在）。 */
   messageId?: string;
   /** 事件时间(ISO 字符串,渲染时交给调用方的 timeOf) */
   ts: string;
@@ -122,11 +124,18 @@ export class DigestLedger {
     this.droppedOldest = 0;
   }
 
-  /** 移除指定消息号对应的记录（例如晚到确认该条引用了 bot 自己，改为立即投递后避免摘要重复）。 */
-  removeMessage(messageId: number | string): boolean {
+  /**
+   * 仅移除指定会话中对应消息号的 `qq.message` 记录，保留同消息号的独立通知（如 `qq.recall`）。
+   */
+  removeMessage(messageId: number | string, conv?: Conv): boolean {
     const key = String(messageId);
     const before = this.entries.length;
-    this.entries = this.entries.filter((entry) => entry.messageId !== key);
+    this.entries = this.entries.filter((entry) => {
+      const isMsg = entry.eventType ? entry.eventType === 'qq.message' : entry.tag === '';
+      if (!isMsg || entry.messageId !== key) return true;
+      if (conv && (entry.conv.kind !== conv.kind || entry.conv.id !== conv.id)) return true;
+      return false;
+    });
     if (this.entries.length === 0) this.fromMs = 0;
     return this.entries.length !== before;
   }
@@ -155,10 +164,10 @@ function entryOf(event: DigestEventInput, conv: Conv): DigestEntry | null {
   const messageId = rawMid !== undefined && rawMid !== null ? String(rawMid) : undefined;
   if (event.type === 'qq.message') {
     if (!text) return null;
-    return { conv, ...(messageId ? { messageId } : {}), ts, sender, body: messageBody(text), tag: '' };
+    return { conv, eventType: event.type, ...(messageId ? { messageId } : {}), ts, sender, body: messageBody(text), tag: '' };
   }
   const tag = TYPE_TAG[event.type] ?? `[${event.type.replace(/^qq\./, '')}]`;
-  return { conv, ...(messageId ? { messageId } : {}), ts, sender: '', body: stripConvPrefix(text), tag };
+  return { conv, eventType: event.type, ...(messageId ? { messageId } : {}), ts, sender: '', body: stripConvPrefix(text), tag };
 }
 
 /**
