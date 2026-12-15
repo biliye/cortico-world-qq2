@@ -206,7 +206,7 @@ describe('群聊那道闸在他手上', () => {
     expect(mock.outbox).toHaveLength(0);
   });
 
-  it('复用已取出的 qq2_say 时，整对象替换 cfg.voice 后立即按最新开关生效', async () => {
+  it('复用已取出的 qq2_say 时，替换 cfg.voice 后立即使用最新开关和分条上限', async () => {
     await mod.stop();
     await mock.close();
     mock = new MockNapCat({ port: 0, groupId: GROUP, selfId: SELF, selfNickname: 'bot', groupName: '深夜食堂' });
@@ -243,6 +243,15 @@ describe('群聊那道闸在他手上', () => {
     expect(privText).toContain('语音开关关着');
     expect(mock.outbox).toHaveLength(0);
     expect(spoken).toHaveLength(0);
+
+    cfg.voice = { ...cfg.voice, enabled: true, maxBars: 3 };
+    const sent = await cachedSay.handler({ to: `private:${PEER}`, text: SENTENCE.repeat(5) }, bareCtx);
+    if (typeof sent === 'string') throw new Error(sent);
+    expect(segTypes()).toEqual(['record', 'record', 'record']);
+    expect(sent.blobs).toHaveLength(3);
+    expect(sent.text).toContain('3 条语音');
+    expect(sent.text).toContain('可用于保存音频');
+    expect(sent.text).toContain('不能传给 qq2_say');
   });
 });
 

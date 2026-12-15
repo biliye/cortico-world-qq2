@@ -133,8 +133,9 @@ export const SAY_DECL: Omit<ToolDef, 'handler'> = {
     'Say it out loud: send a **QQ voice bar** (your own voice) to one conversation ("group:<id>" or "private:<id>"). '
     + 'A voice bar is a message of its own — it carries no text, no image and no quote-reply. '
     + 'Keep it short: what you would actually say out loud is one or two sentences. '
-    + 'Longer text is spoken as at most a couple of bars, and if it still does not fit you are told to send text instead. '
-    + 'Private chats always work; in groups it only works when the owner has switched it on. '
+    + 'Longer text is split at sentence boundaries up to the configured limit (default 2 bars). If it still does not fit, use text instead. '
+    + 'Voice must be enabled. Group chats also require the group voice switch. '
+    + 'Save the returned audio using its handle. This tool accepts text only and cannot replay an audio handle. '
     + 'Queued or unknown receipts may already have been delivered: do not repeat them or send the same content as text.',
   tags: ['speak'],
   barrierAfter: true,

@@ -386,7 +386,7 @@ function sayTool(ctx: WorldToolsContext): ToolDef {
           ? `已念成 ${plan.bars.length} 条语音发到 ${ctx.targetDesc(target)}${secs}。`
           : `已念成一条语音发到 ${ctx.targetDesc(target)}${secs}。`;
       return {
-        text: `${receipts.join('\n')}\n${note}音频句柄在下面,要再发同一条就用它。`,
+        text: `${receipts.join('\n')}\n${note}下方的音频句柄可用于保存音频，不能传给 qq2_say 重发语音条。`,
         blobs,
       };
     },
