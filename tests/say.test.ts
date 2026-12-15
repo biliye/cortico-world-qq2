@@ -205,6 +205,54 @@ describe('群聊那道闸在他手上', () => {
     expect(receipt).toContain('语音开关关着');
     expect(mock.outbox).toHaveLength(0);
   });
+
+  it('复用已取出的 qq2_say 时，替换 cfg.voice 后立即使用最新开关和分条上限', async () => {
+    await mod.stop();
+    await mock.close();
+    mock = new MockNapCat({ port: 0, groupId: GROUP, selfId: SELF, selfNickname: 'bot', groupName: '深夜食堂' });
+    const port = await mock.start();
+    host = new SayHost();
+    spoken = [];
+    sayFailsAt = null;
+    const cfg = {
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      dataDir,
+      split: { enabled: true, maxChunks: 6, intervalMs: 0 },
+      voice: { ...VOICE_DEFAULTS, enabled: true, groupEnabled: true },
+    };
+    mod = new QQ2World(cfg, { say: makeSay() });
+    await mod.start(host.host);
+    await mod.waitReady();
+
+    // 保留同一个已注册 handler，随后整对象替换 cfg.voice
+    const cachedSay = sayTool();
+
+    cfg.voice = { ...cfg.voice, groupEnabled: false };
+    const groupOut = await cachedSay.handler({ to: `group:${GROUP}`, text: '晚安。' }, bareCtx);
+    const groupText = typeof groupOut === 'string' ? groupOut : groupOut.text;
+    expect(groupText).toContain('群里发语音他还没打开');
+    expect(mock.outbox).toHaveLength(0);
+    expect(spoken).toHaveLength(0);
+
+    cfg.voice = { ...cfg.voice, enabled: false };
+    const privOut = await cachedSay.handler({ to: `private:${PEER}`, text: '晚安。' }, bareCtx);
+    const privText = typeof privOut === 'string' ? privOut : privOut.text;
+    expect(privText).toContain('语音开关关着');
+    expect(mock.outbox).toHaveLength(0);
+    expect(spoken).toHaveLength(0);
+
+    cfg.voice = { ...cfg.voice, enabled: true, maxBars: 3 };
+    const sent = await cachedSay.handler({ to: `private:${PEER}`, text: SENTENCE.repeat(5) }, bareCtx);
+    if (typeof sent === 'string') throw new Error(sent);
+    expect(segTypes()).toEqual(['record', 'record', 'record']);
+    expect(sent.blobs).toHaveLength(3);
+    expect(sent.text).toContain('3 条语音');
+    expect(sent.text).toContain('可用于保存音频');
+    expect(sent.text).toContain('不能传给 qq2_say');
+  });
 });
 
 describe('长了分两条、再长回绝', () => {

@@ -1,62 +1,55 @@
 /**
- * QQ World(第二份,id `qq2`)。源码自 `src/worlds/qq/world.ts` 迁出,协议与渲染的
- * 零件(driver / normalize / history-tools / conversation / vision)仍从框架 import;
- * 本包自己持有的是消息处理、起草-确认门、发送、控制台面板,以及**新的群聊模式**。
+ * QQ World(第二份,id `qq2`)核心调度层。
  *
- * 仅监听配置名单中的群与私聊,名单可通过 Web 热更新。其他会话与请求不落盘。
- * 每条消息渲染带会话标签(`[群「X」HH:MM]` / `[私聊 HH:MM]`),事件 meta.conv
- * 记录归属,发送/回复据此路由。
- *
- * 发送使用起草-确认门:draft 暂存单槽草稿并形成一次推理屏障。起草期间已经
- * 到达的会话消息会作为新的 user 事件紧随其后投递；下一次推理可确认或取消。
- *
- * **群聊模式**(`worlds.qq2.mode`,四态,全局一套,只作用于群会话;她可以用 `qq2_mode` 切):
- * 攒批(默认,`debounce`;被@ 仍立即给)/ 专注(每条 `flush`,立刻给)/
- * 压缩(只落库 + 进账本,每 N 分钟折成一份摘要投一次;被@ 与私聊仍立刻给)/
- * 睡眠(只落库、不投递也不进队列)。落点是 {@link modeAwareHost}:所有推送统一过一层策略。
+ * 负责连接生命周期、群聊三档投递模式（攒批/压缩/睡眠）与压缩账本、入站事件与唤醒状态机、
+ * 动态环境提示词变量；工具声明、媒体辅助、合并转发展开、控制台面板、出站发送与工具处理器
+ * 已拆分至同目录 `tool-decls.ts` / `world-media.ts` / `world-forward.ts` / `world-console.ts` /
+ * `world-send.ts` / `world-tools.ts`。
  */
-import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import type {
-  ConfigGroup,
+  BlobInput,
+  Logger,
   PushOptions,
-  WorldWebUiDecl,
+  ToolDef,
   World,
   WorldHost,
-  Logger,
-  StoragePart,
-  ToolDef,
-  ToolOutcome,
-  BlobInput,
+  WorldWebUiDecl,
 } from 'cortico/core/types.ts';
-import { DEFAULT_MODE, MENTION_META_KEY, MODE_LABEL, MODE_RECEIPT, QQ_MODES, convOf, normalizeQQMode, planDelivery, type QQMode } from './modes.ts';
-import { DigestLedger, renderDigest } from './digest.ts';
-import { splitForSending } from './split.ts';
-import { ImageLibrary, type PrecheckResult } from './images.ts';
-import { IMAGE_KIND_IDS, LabelStore, kindLabel, normalizeKind } from './labels.ts';
-import { FileLibrary, extOf, formatBytes, type FileRecord } from './files.ts';
-import { isGif } from './gif-preview.ts';
+import { nowIso, nullLogger, shortTime } from 'cortico/core/util.ts';
 import { transcribeVoice } from './asr.ts';
-import { SPLIT_DEFAULTS, VOICE_DEFAULTS, FILES_DEFAULTS, ASR_DEFAULTS, DIGEST_DEFAULTS, sendSplitDelimiter, type QQImagesConfig, type QQSendSplitConfig, type QQVoiceConfig, type QQFilesConfig, type QQAsrConfig, type QQDigestConfig } from './config.ts';
-import { planVoiceBars, billableChars, type SayResult } from './voice.ts';
-
-/** `qq_draft` → `qq2_draft`:本包的工具名与内建 qq World 的错开(内建那些名字已被占用)。 */
-function renameQqTool(name: string): string {
-  return name.replace(/^qq_/, 'qq2_');
-}
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { nowIso, shortTime, nullLogger } from 'cortico/core/util.ts';
 import {
-  eventInConversation,
+  ASR_DEFAULTS,
+  DIGEST_DEFAULTS,
+  FILES_DEFAULTS,
+  sendSplitDelimiter,
+  type QQAsrConfig,
+  type QQDigestConfig,
+  type QQFilesConfig,
+  type QQImagesConfig,
+  type QQSendSplitConfig,
+  type QQVoiceConfig,
+} from './config.ts';
+import { DigestLedger, renderDigest } from './digest.ts';
+import { FileLibrary, formatBytes } from './files.ts';
+import { ImageLibrary, type PrecheckResult } from './images.ts';
+import { LabelStore } from './labels.ts';
+import {
+  DEFAULT_MODE,
+  MENTION_META_KEY,
+  MODE_LABEL,
+  convOf,
+  normalizeQQMode,
+  planDelivery,
+  type QQMode,
+} from './modes.ts';
+import {
   parseConversationAddress,
   sameConversation,
   type Conv,
 } from './onebot/conversation.ts';
-import { OneBotDriver, OneBotNotConnectedError, RETCODE_UNSUPPORTED_ACTION, type OneBotEvent } from './onebot/driver.ts';
-import { HISTORY_TOOL_DECLS, createHistoryTools } from './onebot/history-tools.ts';
-import { detectImageMime, MIME_EXT } from './onebot/image-download.ts';
+import { OneBotDriver, type OneBotEvent } from './onebot/driver.ts';
 import {
-  buildOutgoing,
   makeImagePolicy,
   parseJsonCard,
   renderIncoming,
@@ -68,382 +61,50 @@ import {
   type Segment,
 } from './onebot/normalize.ts';
 import type { VisionService } from './onebot/vision.ts';
-import { QQ_DEFAULTS, QQ_SECRETS, QQ_CONFIG_GROUP, QQ_MODE_CONFIG_GROUP, QQ_SEND_CONFIG_GROUP, QQ_VOICE_CONFIG_GROUP, QQ_INBOUND_CONFIG_GROUP, type QQRosterEntry } from './config.ts';
+import { EVENT_SOURCE, QQ2_HISTORY_TOOL_DECLS, QQ2_TOOL_DECLS } from './tool-decls.ts';
+import type { SayResult } from './voice.ts';
+import {
+  buildWebUiDecl,
+  enabledRosterIds,
+  type ConsoleContext,
+  type QQGatePanelDeps,
+} from './world-console.ts';
+import { lookupForward, type ForwardFollowUpPush } from './world-forward.ts';
+import {
+  GIF_PREVIEW_NOTE,
+  attachOffNote,
+  extractImageName,
+  extractImageUrl,
+  gifOriginalAttachment,
+  imageAttachment,
+  looksLikeGif,
+  withNote,
+  withTimeout,
+} from './world-media.ts';
+import {
+  sendFileToTarget,
+  sendPartsToTarget,
+  type KnownMessageRecord,
+  type PendingDraft,
+  type SendContext,
+  type SendPartsOptions,
+  type SendResult,
+} from './world-send.ts';
+import { buildWorldTools } from './world-tools.ts';
 
 export type { Conv } from './onebot/conversation.ts';
+export { EVENT_SOURCE, QQ2_HISTORY_TOOL_DECLS, QQ2_TOOL_DECLS, enabledRosterIds };
+
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
-
-/** QQ在查不到账号资料时返回的昵称占位,等于「没有名字」。 */
-const PLACEHOLDER_NICKNAME = 'QQ用户';
-
-/** 合并转发里再套合并转发时,往里摊几层。现实里极少超过两层。 */
-const MAX_FORWARD_NEST = 2;
-
-/** 一次展开最多列多少行:一份转发记录可以是几百条,别让它把一条事件的正文撑爆。 */
-const MAX_FORWARD_LINES = 300;
-
-/**
- * 一份转发记录里最多给几张图编号。转发正文只给编号、不挂附件(附件每轮重发),
- * 所以编号多了没有代价;真正有代价的是**取回**(下载 + 落盘),所以要有个上限。
- */
-const MAX_FORWARD_IMAGES = 12;
-
-/**
- * 发送一条消息愿意等多久回执。默认的 10 秒(`driver.ts` 的 `DEFAULT_API_TIMEOUT_MS`)对
- * 这条公网线太紧:协议端忙起来回执要 6~15 秒(实测 p99 约 7 秒、最长 15.8 秒)。超时那一刻
- * 消息**可能已经送达**,而回执写着「没发出去、草稿留着」,照着重发就是两条一样的话。
- *
- * 只给发送这一路放宽:查历史、取消息那种读操作失败得快一点更好,读错了重来没有副作用。
- */
-const SEND_TIMEOUT_MS = 30_000;
-const FILE_SEND_TIMEOUT_MS = 90_000;
-const MAX_OUTGOING_FILE_BYTES = 10 * 1024 * 1024;
-const DRAFT_SEND_IN_PROGRESS = '[已入队] 草稿正在发送，未重复提交。在途发送无法撤回，请等待原调用返回。';
-
-type SendResult = { state: 'queued' | 'confirmed' | 'unknown' | 'failed'; receipt: string; ids: string[] };
-
-/** 消息发送只有提交前未连接或桥明确拒绝才视为未发送。 */
-function definitelyNotSent(error: unknown): boolean {
-  return error instanceof OneBotNotConnectedError
-    || (error instanceof Error && 'retcode' in error && typeof error.retcode === 'number');
-}
-
-/**
- * 事件与历史查询用的 source,**沿用内置的 `qq`**,而不是本 World 的 id `qq2`。
- *
- * 这是有意的不一致,理由在数据那一侧:`source` 是历史命名空间——`store.range({source})`、
- * 历史工具、控制台事件面板、引用回复用的消息号索引,全部按它找。迁移那一刻事件库里已有
- * **682 条** source=qq 的记录(其中 534 条是他的消息);换成 `qq2` 就等于把她的 QQ 历史
- * 劈成两半,`qq2_read_history` 从此查不到迁移前说过的话,面板里也只剩一半。
- *
- * `source` 在 core 里只当过滤键用,不对照 World id(`event-store.ts:249/275`、
- * `web/server.ts:1302`),所以这样写没有副作用;唯一要守的是:内置那个 qq World 必须
- * 关掉(`worlds.qq.enabled: false`),否则两个 World 往同一个命名空间里写。
- */
-export const EVENT_SOURCE = 'qq';
-
-
-
-export function enabledRosterIds(entries: QQRosterEntry[]): number[] {
-  return entries.filter((e) => e.enabled).map((e) => e.id);
-}
-
-/*
- * 下面这一组是**工具的静态声明**:名字、描述、参数、标签只有一份,`tools()` 拿它拼 handler,
- * 定义里的 `describe.tools` 也拿它(见 definition.ts)。描述与参数一个字都不许在这里现算 ——
- * `check:extension` 会把 describe.json 与这里的字段逐字比对。
- *
- * 这里列的是 `tools()` **可能返回的全部**工具,含按配置/能力出现的三条(看图、取旧图、读文件)。
- */
-
-/** `qq2_mode` */
-const MODE_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_mode',
-  description:
-    'Choose how group-chat QQ messages reach you. "batch": hold group messages briefly and hand them over as one batch '
-    + 'once the room goes quiet; a direct @mention, quote-reply to your message, or poke to you still wakes you at once (the default). '
-    + '"digest": keep group messages in a window and hand over one compact summary per window (default 10 minutes); '
-    + 'a direct @mention, quote-reply to you, or poke to you still wakes you at once. '
-    + '"sleep": keep recording group messages but stop waking you, and do not pile them up for later; read them '
-    + 'back with qq2_read_history when you want; a direct @mention, quote-reply to you, or poke to you still wakes you at once. '
-    + 'Group chats only: private messages are unaffected either way. '
-    + 'The setting is written back to config and survives a restart.',
-  tags: ['act'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      mode: {
-        type: 'string',
-        enum: [...QQ_MODES],
-        description: 'batch=攒批(默认)、digest=压缩、sleep=睡眠。',
-      },
-      minutes: {
-        type: 'number',
-        minimum: 0.1,
-        maximum: 1440,
-        description:
-          'Only for "digest": how long one window lasts, in minutes (default 10). Omit to keep the current value. '
-          + 'Written back to config, so it survives a restart.',
-      },
-    },
-    required: ['mode'],
-  },
-};
-
-/** `qq2_draft` */
-const DRAFT_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_draft',
-  description:
-    'Stage a QQ message or file without sending. This ends the current tool sequence so you can review the draft and any newly arrived user events once before calling confirm (send or cancel). An unconfirmed draft is discarded at end of turn.',
-  tags: ['speak'],
-  barrierAfter: true,
-  parameters: {
-    type: 'object',
-    properties: {
-      to: {
-        type: 'string',
-        description:
-          'Target conversation: "group:<id>" or "private:<id>" (numeric QQ group/user id, not a name). Optional when reply_to is given (taken from the quoted message).',
-      },
-      text: { type: 'string', description: 'Message text. Optional if image is given.' },
-      image: {
-        type: 'string',
-        description:
-          'Optional. An image to send, given by IMG-N (e.g. IMG-3, for one that came through QQ even if you '
-          + 'did not keep it), a log: handle from a [blob ...] line you saw, or a mem: handle of one kept '
-          + 'in your workspace. Prefer mem: for pictures you want to keep sending; IMG-N stops working '
-          + 'when the image cache is cleared.',
-      },
-      file: {
-        type: 'string',
-        description: 'Send one file (up to 10 MiB) to an explicit target. Use a FILE-N id or a log: or mem: attachment handle. Leave text, image and reply_to empty.',
-      },
-      filename: {
-        type: 'string',
-        description: 'Filename shown in QQ, including the extension. Required for a log: or mem: handle; a FILE-N id defaults to its original name.',
-      },
-      reply_to: {
-        type: 'string',
-        description:
-          'Optional. The QQ message id to quote-reply — the `#<id>` shown at the start of that message line.',
-      },
-    },
-    required: [],
-  },
-};
-
-/** `qq2_confirm` */
-const CONFIRM_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_confirm',
-  description:
-    'Use decision="send" to submit the last draft or decision="cancel" to discard it. Receipts distinguish queued, bridge-confirmed, and unknown. '
-    + 'Check QQ before resending anything queued or unknown. A failure before submission or a definite rejection can leave the draft available for retry. '
-    + 'If a file recipient was removed from the watch list, the file draft is discarded. Stage a new draft with a watched recipient.',
-  tags: ['speak'],
-  parameters: {
-    type: 'object',
-    properties: {
-      decision: {
-        type: 'string',
-        enum: ['send', 'cancel'],
-        description: '"send" or "cancel".',
-      },
-    },
-    required: ['decision'],
-  },
-};
-
-/** `qq2_say` */
-const SAY_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_say',
-  description:
-    'Say it out loud: send a **QQ voice bar** (your own voice) to one conversation ("group:<id>" or "private:<id>"). '
-    + 'A voice bar is a message of its own — it carries no text, no image and no quote-reply. '
-    + 'Keep it short: what you would actually say out loud is one or two sentences. '
-    + 'Longer text is spoken as at most a couple of bars, and if it still does not fit you are told to send text instead. '
-    + 'Private chats always work; in groups it only works when the owner has switched it on. '
-    + 'Queued or unknown receipts may already have been delivered: do not repeat them or send the same content as text.',
-  tags: ['speak'],
-  barrierAfter: true,
-  parameters: {
-    type: 'object',
-    properties: {
-      to: {
-        type: 'string',
-        description: 'Target conversation: "group:<id>" or "private:<id>" (numeric QQ group/user id, not a name).',
-      },
-      text: {
-        type: 'string',
-        description: 'What to say. Short — one or two sentences, like a person speaking.',
-      },
-    },
-    required: ['to', 'text'],
-  },
-};
-
-/** `qq2_read_file`(文件库在时才有) */
-const READ_FILE_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_read_file',
-  description:
-    'Read a text file that came through QQ, by its FILE-N id, one stretch at a time. Small files already '
-    + 'reach you in full inside the message; this is for the bigger ones, where the message only showed the '
-    + 'first few lines. offset/limit count LINES and offset starts at 1. You get the text only — never raw bytes.',
-  tags: ['read'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      file_id: { type: 'string', description: 'File id from a "[文件 … FILE-3]" line, e.g. FILE-3 (file3 and 3 work too).' },
-      offset: { type: 'integer', description: 'First line to read, 1-based. Defaults to 1.' },
-      limit: { type: 'integer', description: 'How many lines to read. Defaults to 200.' },
-    },
-    required: ['file_id'],
-  },
-};
-
-const GET_ATTACHMENT_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_get_attachment',
-  description:
-    'Retrieve the original bytes of a QQ attachment by its IMG-N or FILE-N id. The receipt gives a filename '
-    + 'and a Cortico log: handle you can pass to another tool, such as devshop_start. Choose an accepted '
-    + 'destination filename if that tool rejects the original name. Image originals, '
-    + 'including animated GIFs, are handed off as binary files. Use qq2_get_image to see the preview, or qq2_read_file to read text.',
-  tags: ['read'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      attachment_id: { type: 'string', description: 'The full QQ attachment id, e.g. IMG-3 or FILE-8.' },
-    },
-    required: ['attachment_id'],
-  },
-};
-
-/** `qq2_get_image`(视觉或取图库任一在时才有) */
-const GET_IMAGE_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_get_image',
-  description:
-    'Bring back a QQ image by its IMG-N id, using the local copy when available. '
-    + 'For GIFs, returns both a nine-frame PNG preview (to inspect frames) and a binary log: handle for the original GIF '
-    + '(use that original handle with save_blob or qq2_draft; do not save the nine-frame PNG). '
-    + 'Set original=true to attach the original GIF directly as image/gif. '
-    + 'If you want to keep an image, save_blob it: an attachment you do not save is out of reach again once this leaves your context.',
-  tags: ['read'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      image_id: {
-        type: 'string',
-        description: 'Image id from a "[图片 IMG-N …]" line, e.g. IMG-3 (img3 and 3 work too).',
-      },
-      original: { type: 'boolean', description: 'Attach the original GIF directly as image/gif instead of the PNG preview.' },
-    },
-    required: ['image_id'],
-  },
-};
-
-/** `qq2_image_tag`(标签库在时才有) */
-const IMAGE_TAG_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_image_tag',
-  description:
-    'Give an image that came through QQ a name of your own and one fixed kind, so later copies of the '
-    + 'same picture arrive as text you can recognize instead of bytes. The label is keyed by content: '
-    + 'every copy with identical bytes shares it. Use it for stickers you want to find again, and for '
-    + 'photos/letters/screenshots worth remembering. If you saved the picture with save_blob, pass the '
-    + 'mem: handle as saved so the album can point at your copy.',
-  tags: ['write'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      image_id: { type: 'string', description: 'Image id from a "[图片 IMG-N …]" line, e.g. IMG-3.' },
-      label: { type: 'string', description: 'One short name of your own, e.g. "无语猫" (max 80 characters).' },
-      kind: {
-        type: 'string',
-        enum: [...IMAGE_KIND_IDS],
-        description: 'sticker=表情包, photo=合影, letter=信, screenshot=截图, other=其他.',
-      },
-      saved: {
-        type: 'string',
-        description: 'Optional mem: handle of the copy you kept in your workspace (from save_blob).',
-      },
-    },
-    required: ['image_id', 'label', 'kind'],
-  },
-};
-
-/** `qq2_images`(标签库在时才有) */
-const IMAGE_LIST_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_images',
-  description:
-    'List the images you have named, newest label first; filter with a word or a kind. With format="md" '
-    + 'you get the lines to write into note/library/表情包.md (the label store stays the source of truth, '
-    + 'so regenerate that file instead of editing it by hand). An image you have not named will not be '
-    + 'listed; bring it back by its IMG-N with qq2_get_image first.',
-  tags: ['read'],
-  parameters: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      query: { type: 'string', description: 'Match the label, kind, IMG-N or saved path. Omit for all.' },
-      kind: {
-        type: 'string',
-        enum: [...IMAGE_KIND_IDS],
-        description: 'Only this kind: sticker=表情包, photo=合影, letter=信, screenshot=截图, other=其他.',
-      },
-      limit: { type: 'integer', minimum: 1, maximum: 200, description: 'How many to return. Default 50.' },
-      format: {
-        type: 'string',
-        enum: ['text', 'md'],
-        description: 'text (default): one line per image; md: ready to write into note/library/表情包.md.',
-      },
-    },
-    required: [],
-  },
-};
-
-/** `qq2_view_image`(配了辅助视觉才有) */
-const VIEW_IMAGE_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'qq2_view_image',
-  description: 'Ask the auxiliary vision model a specific question about an image.',
-  tags: ['read'],
-  parameters: {
-    type: 'object',
-    properties: {
-      image_id: { type: 'string', description: 'Image id, e.g. IMG-3.' },
-      prompt: { type: 'string', description: 'Your question about the image.' },
-    },
-    required: ['image_id', 'prompt'],
-  },
-};
-
-/**
- * 历史工具那两条的声明是**框架给的**(`HISTORY_TOOL_DECLS`),这里只改名。
- * `tools()` 里跑的是 `createHistoryTools` 现造的那份 —— 两者出自框架同一个常量,名字与字段不会走偏。
- */
-export const QQ2_HISTORY_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> =
-  HISTORY_TOOL_DECLS.map((decl) => ({ ...decl, name: renameQqTool(decl.name) }));
-
-/** 全部工具的静态声明,顺序与 `tools()` 一致;定义里的 `describe.tools` 直接取它。 */
-export const QQ2_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
-  MODE_DECL,
-  DRAFT_DECL,
-  CONFIRM_DECL,
-  SAY_DECL,
-  ...QQ2_HISTORY_TOOL_DECLS,
-  VIEW_IMAGE_DECL,
-  GET_IMAGE_DECL,
-  IMAGE_TAG_DECL,
-  IMAGE_LIST_DECL,
-  READ_FILE_DECL,
-  GET_ATTACHMENT_DECL,
-];
 
 /** `host.pushEvent` 的入参;包装器只改 opts,不动事件本身。 */
 type PushedEvent = Parameters<WorldHost['pushEvent']>[0];
-type PushFollowUp = (event: Pick<PushedEvent, 'type' | 'text' | 'meta' | 'blobs'>) => ReturnType<WorldHost['pushEvent']>;
+type PushFollowUp = ForwardFollowUpPush;
 
 interface WakeState {
   mentioned: boolean;
   archiveOnly: boolean;
   digestWindow?: { discarded: boolean };
-}
-
-/** 断线期间保留的身份快照仅供提示词使用，发送回录只认本次连接。 */
-function confirmedSender(driver: OneBotDriver) {
-  const selfId = driver.confirmedSelfId;
-  const nickname = driver.identityFresh && driver.identity?.selfId === selfId
-    ? driver.identity?.nickname : undefined;
-  return {
-    selfId,
-    senderKey: selfId === undefined ? 'self' : String(selfId),
-    meta: {
-      ...(selfId !== undefined ? { user_id: selfId } : {}),
-      ...(nickname !== undefined ? { sender_name: nickname } : {}),
-    },
-  };
 }
 
 /**
@@ -534,28 +195,6 @@ interface QQWorldConfig {
   heartbeatIntervalMs?: number;
 }
 
-/**
- * 「QQ 接入」面板的装配数据面。装配层管理 roster、enabled、持久化与重启；
- * World 管理面板语义和校验。缺少该依赖时 gate/roster 面板不可用。
- */
-interface QQGatePanelDeps {
-  /** config.worlds.qq2.enabled(当前进程装配态;改它要重启才生效) */
-  enabled(): boolean;
-  wsUrl(): string;
-  /** 是否已配置 access token(只报有无,不回明文) */
-  tokenSet(): boolean;
-  /** 完整监听名单,包含未进入 World 监听集合的 disabled 条目。 */
-  roster(): { groups: QQRosterEntry[]; privates: QQRosterEntry[] };
-  /** 整体替换名单并写回 config.json;返回一句结果描述 */
-  setRoster(groups: QQRosterEntry[], privates: QQRosterEntry[]): string;
-  /** 持久化 worlds.qq.enabled;本身不重启,重启由调用方另行触发 */
-  setEnabled(enabled: boolean): void;
-  /** 持久化 NapCat 连接(wsUrl + token);token 空串=保持原值不动 */
-  setConnection(wsUrl: string, token: string): void;
-  /** 落重启标志并让进程退出(启动器重新拉起,回来是暂停态) */
-  restart(): void;
-}
-
 interface QQWorldDeps {
   vision?: VisionService;
   gate?: QQGatePanelDeps;
@@ -569,45 +208,6 @@ interface QQWorldDeps {
    * 于是「不发一个字节、不花一分钱」也能把 qq2_say 整条路走完。
    */
   say?: (text: string) => Promise<SayResult>;
-}
-
-/** 暂存的草稿(单槽,一进一出;不确认到本轮末即作废) */
-interface PendingDraft {
-  target: Conv;
-  text: string;
-  /** 引用回复的平台message_id(已从游标解析好) */
-  replyMessageId?: number | string;
-  /** 要发送的图片的句柄(`log:` 她看见过的 / `mem:` 她收藏的);无=纯文本 */
-  imageRef?: string;
-  file?: { name: string; bytes: Buffer };
-}
-
-interface ForwardNode {
-  line: string;
-  /** 正文(不带发言人前缀),身份塌掉时重新渲染用 */
-  body: string;
-  /** 协议给了可用的发言人名字(不是空、也不是「QQ用户」占位) */
-  named: boolean;
-  /**
-   * 我们自己插的说明行(「下面这层是转发里又套着的一份转发记录」那种),不是协议里的话。
-   * 身份塌掉判定与自身节点补回都要把它们排除掉。
-   */
-  note?: boolean;
-  time?: number;
-  userId?: string;
-  messageType?: string;
-}
-
-/** 转发里登记好编号的一张图:正文给句柄,字节由 lookupForward 在后台取回。 */
-interface ForwardImage {
-  id: string;
-  gif: boolean;
-}
-
-/** 一次转发展开里收集的图(以及「超过上限没给编号」的计数)。 */
-interface ForwardImageSink {
-  images: ForwardImage[];
-  skipped: number;
 }
 
 export class QQ2World implements World {
@@ -664,7 +264,7 @@ export class QQ2World implements World {
    * 已记录的 QQ 消息:平台 message_id → 所在会话、时间与实际作者 QQ 号(内存索引,启动时从store重建)。
    * QQ 消息身份即平台自身的 message_id,不使用 core 事件游标。
    */
-  private knownMessages = new Map<string, { conv: Conv; ts: string; senderId?: string }>();
+  private knownMessages = new Map<string, KnownMessageRecord>();
   /** 本次连接在拿到已确认账号前发出的消息号（message_id -> connectionSeq），确认账号后回填作者，跨连接自动失效 */
   private pendingSelfSentIds = new Map<string, number>();
   /** 近期已撤回的消息集合（`${conv.kind}:${conv.id}:${mid}`），避免慢 get_msg 返回后把已撤回的问题再拿去唤醒 */
@@ -1084,334 +684,26 @@ export class QQ2World implements World {
     };
   }
 
-  /**
-   * 控制台里露出什么:连接状态徽标 + 本 World 的三个专用面板 + 视觉旋钮。
-   * 控制台不认识 'qq2' 这个 id,它只照这份声明渲染。
-   */
+  /** 控制台声明与面板 RPC 统一委托给 `world-console.ts`。 */
+  private consoleContext(): ConsoleContext {
+    return {
+      envPromptFile: ENV_PROMPT_FILE,
+      getVoiceCfg: () => this.cfg.voice,
+      gate: this.gate,
+      voiceCredential: this.voiceCredential,
+      vision: this.vision,
+      images: this.images,
+      files: this.files,
+      host: () => this.host,
+      log: () => this.log,
+      getConnection: () => this.getConnection(),
+      currentMode: () => this.currentMode(),
+      currentDigestMinutes: () => this.currentDigestMinutes(),
+    };
+  }
+
   webUi(): WorldWebUiDecl {
-    const conn = this.getConnection();
-    const curMode = this.currentMode();
-    return {
-      // 两条链路各一颗:协议端连着没有、监听名单空不空。
-      //
-      // 接入门关着 = 灰(拨下来的);开着却连不上协议端 = 红:这个渠道存在的全部意义
-      // 就是连着那个协议端,连不上就是她在 QQ 上失联了。名单空着不算故障,但那时候
-      // 连着也收不到任何消息——所以它值一颗自己的灯。
-      lamps: [
-        {
-          label: '协议端',
-          ...(this.gate?.enabled() === false
-            ? { state: 'offline' as const, hint: '接入门关闭' }
-            : conn.connected
-              ? { state: 'online' as const, hint: conn.nickname || String(conn.selfId ?? '') }
-              : { state: 'error' as const, hint: '未连接' }),
-        },
-        {
-          label: '监听',
-          ...(conn.groups.length + conn.privates.length > 0
-            ? {
-                state: 'online' as const,
-                hint: `群 ${conn.groups.length} · 私聊 ${conn.privates.length}`,
-              }
-            : { state: 'offline' as const, hint: '名单为空' }),
-        },
-      ],
-      badges: [
-        {
-          label: '协议端',
-          value: conn.connected ? `已连接 ${conn.nickname || conn.selfId || ''}`.trim() : '未连接',
-          tone: conn.connected ? 'on' : 'off',
-        },
-        { label: '监听', value: `群 ${conn.groups.length} · 私聊 ${conn.privates.length}` },
-        {
-          label: '群聊模式',
-          value: curMode === 'digest'
-            ? `${MODE_LABEL.digest}(digest, ${this.currentDigestMinutes()} 分钟)`
-            : `${MODE_LABEL[curMode]}(${curMode})`,
-          // 睡眠时这颗灯按灰画:不是故障,是它此刻本来就不该看群。
-          ...(curMode === 'sleep' ? { tone: 'off' as const } : {}),
-        },
-        ...(this.images ? [{ label: '取图', value: `${this.images.imageCount()} 张` }] : []),
-        {
-          // 语音条:私聊一直可用,群聊那道闸在他手上——徽标把这两句一起说清。
-          label: '语音',
-          value:
-            this.cfg.voice?.enabled === false
-              ? '关'
-              : this.cfg.voice?.groupEnabled === true
-                ? '私聊·群聊'
-                : '仅私聊',
-          ...(this.cfg.voice?.enabled === false || this.cfg.voice?.groupEnabled !== true
-            ? { tone: 'off' as const }
-            : {}),
-        },
-      ],
-      // 局部 id 与 src/webui/client.ts 的面板注册对应。
-      panels: [
-        { id: 'gate', title: '接入门', description: '接入开关、连接状态与协议端地址。' },
-        { id: 'voice', title: '语音', getMethods: ['state'] },
-        { id: 'roster', title: '监听名单', description: '监听哪些群、哪些私聊;改动热生效。' },
-        { id: 'events', title: '事件', description: '事件库里 source=qq 的历史,按会话翻。' },
-      ],
-      invoke: (panel, method, args) => this.invokePanel(panel, method, args),
-      promptDocs: [
-        {
-          key: 'worlds.qq2.envPrompt',
-          title: 'QQ · 环境提示词',
-          description: 'QQ 渠道的常驻事实(消息形态、起草确认门、图片、群聊模式)。',
-          path: ENV_PROMPT_FILE,
-          role: 'envPrompt',
-          vars: [
-            {
-              name: 'qq.conversations',
-              description: '当前监听的群与私聊清单,每行一条:群名、群号、你在该群的昵称。',
-              multiline: true,
-            },
-            {
-              name: 'qq.identity',
-              description: '你自己的 QQ 号;未连接协议端时为空(此时用缺省文案)。',
-            },
-            {
-              name: 'qq.mode',
-              description: '当前群聊模式,形如「攒批(batch)」;用 qq2_mode 或控制台切换。',
-            },
-            {
-              name: 'qq.digest',
-              description: '压缩挡的窗口长度(分钟)。攒批/睡眠挡下这个值不影响任何行为。',
-            },
-            {
-              name: 'qq.split',
-              description: '当前文字分条发送的拆句规则说明。',
-            },
-          ],
-        },
-      ],
-      config: [QQ_CONFIG_GROUP, QQ_MODE_CONFIG_GROUP, QQ_SEND_CONFIG_GROUP, QQ_VOICE_CONFIG_GROUP, QQ_INBOUND_CONFIG_GROUP],
-      // 视觉与取图库互斥,所以那里最多一项;文件库是独立的一项(与图片无关)。
-      ...(this.vision || this.images || this.files
-        ? {
-            storage: [
-              ...(this.vision
-                ? [this.visionStorage(this.vision)]
-                : this.images
-                  ? [this.imageStorage(this.images)]
-                  : []),
-              ...(this.files ? [this.fileStorage(this.files)] : []),
-            ],
-          }
-        : {}),
-    };
-  }
-
-  /** 文件库的落盘(文件字节 + 登记表)作为可清除存储上报。 */
-  private fileStorage(files: FileLibrary): StoragePart {
-    return {
-      key: 'files',
-      label: 'QQ 收到的文件(字节 + 登记表)',
-      kind: 'disk',
-      location: 'qq-files/',
-      note: '文件字节与登记表全部抹除,FILE 编号归零;历史消息里的旧 FILE-N 此后查不到',
-      stat: () => `${files.fileCount()}个文件`,
-      clear: () => `已清除${files.clear()}个文件的缓存`,
-    };
-  }
-
-  /** 取图库的落盘(图片字节 + 登记表)作为可清除存储上报。 */
-  private imageStorage(images: ImageLibrary): StoragePart {
-    return {
-      key: 'images',
-      label: 'QQ 取图缓存(图片字节 + 哈希登记表)',
-      kind: 'disk',
-      location: 'qq-images/',
-      note: '图片字节与登记表全部抹除,IMG 编号归零;历史消息里的旧 IMG-N 此后查不到',
-      stat: () => `${images.imageCount()}张图`,
-      clear: () => `已清除${images.clear()}张图的取图缓存`,
-    };
-  }
-
-  /** 辅助视觉的缓存(图片字节 + 被动描述 + 追问 session)作为可清除存储上报。 */
-  private visionStorage(vision: VisionService): StoragePart {
-    return {
-      key: 'vision',
-      label: '外挂视觉缓存(图片+描述+追问session)',
-      kind: 'disk',
-      location: 'data/vision/',
-      note: '图片字节/被动描述/追问轮次全部抹除,IMG计数器归零;历史消息里旧IMG-N此后查不到',
-      stat: () => `${vision.imageCount()}张图`,
-      clear: () => `已清除${vision.clear()}张图的视觉缓存`,
-    };
-  }
-
-  /**
-   * 面板调用按 (panel, method, args) 透传；panel 为 console() 声明中的局部 id。
-   */
-  private async invokePanel(panel: string, method: string, args: unknown[]): Promise<unknown> {
-    if (panel === 'gate') return this.invokeGate(method, args);
-    if (panel === 'voice') return this.invokeVoice(method, args);
-    if (panel === 'roster') return this.invokeRoster(method, args);
-    if (panel === 'events') return this.invokeEvents(method, args);
-    throw new Error(`未知面板: ${panel}`);
-  }
-
-  private invokeVoice(method: string, args: unknown[]): { keyConfigured: boolean } {
-    const credential = this.voiceCredential;
-    if (!credential) throw new Error('MiniMax 密钥设置不可用。');
-    if (method === 'setApiKey') {
-      const key = typeof args[0] === 'string' ? args[0].trim() : '';
-      // '$' 会被宿主替换现有 .env 行时当成替换指令。
-      if (!key || /[^!-~]|\$/.test(key)) throw new Error('请输入有效的 MiniMax API Key。');
-      credential.save(key);
-    } else if (method !== 'state') {
-      throw new Error(`未知面板方法: voice.${method}`);
-    }
-    return { keyConfigured: credential.configured() };
-  }
-
-  /**
-   * 会话名字快照(群名/我的群昵称/私聊称呼)。roster 与 events 两个面板都要拿它
-   * 把号码渲染成人看得懂的名字,而 `ctx.invoke` 只能打到**本面板**——所以两边
-   * 各开一个 `names`,而不是让它们去借 gate 的 `state`。
-   */
-  private convNames(): {
-    groups: Array<{ id: number; name: string; card: string }>;
-    privates: Array<{ id: number; name: string }>;
-  } {
-    const conn = this.getConnection();
-    return { groups: conn.groups, privates: conn.privates };
-  }
-
-  private async invokeGate(method: string, args: unknown[]): Promise<unknown> {
-    const gate = this.gate;
-    if (!gate) throw new Error('QQ 接入控制不可用(装配层没提供 gate 数据面)');
-    if (method === 'state') {
-      const conn = this.getConnection();
-      const roster = gate.roster();
-      return {
-        enabled: gate.enabled(),
-        wsUrl: gate.wsUrl(),
-        tokenSet: gate.tokenSet(),
-        connected: conn.connected,
-        selfId: conn.selfId,
-        nickname: conn.nickname,
-        groups: conn.connected || conn.groups.length > 0
-          ? conn.groups
-          : enabledRosterIds(roster.groups).map((id) => ({ id, name: String(id), card: '' })),
-        privates: conn.connected || conn.privates.length > 0
-          ? conn.privates
-          : enabledRosterIds(roster.privates).map((id) => ({ id, name: '' })),
-      };
-    }
-    if (method === 'setEnabled') {
-      const enabled = args[0];
-      if (typeof enabled !== 'boolean') throw new Error('enabled 必须是布尔');
-      gate.setEnabled(enabled);
-      this.log.warn('QQ 接入开关已改,即将重启', { enabled });
-      this.scheduleGateRestart(gate);
-      return { ok: true, restarting: true, enabled };
-    }
-    if (method === 'setConnection') {
-      const wsUrl = typeof args[0] === 'string' ? args[0].trim() : '';
-      const token = typeof args[1] === 'string' ? args[1] : '';
-      if (!/^wss?:\/\/.+/i.test(wsUrl)) throw new Error('wsUrl 必须是 ws:// 或 wss:// 地址');
-      gate.setConnection(wsUrl, token);
-      this.log.warn('NapCat 连接配置已改,即将重启', { wsUrl, tokenChanged: token !== '' });
-      this.scheduleGateRestart(gate);
-      return { ok: true, restarting: true };
-    }
-    throw new Error(`未知面板方法: gate.${method}`);
-  }
-
-  /** HTTP 响应冲刷后再写重启标志并退出进程。 */
-  private scheduleGateRestart(gate: QQGatePanelDeps): void {
-    setTimeout(() => {
-      try { gate.restart(); } catch (err) { this.log.error('触发重启失败', { error: String(err) }); }
-    }, 300);
-  }
-
-  private async invokeRoster(method: string, args: unknown[]): Promise<unknown> {
-    // 名字快照不依赖装配层的 gate 数据面:名单读不出来的时候,至少还能显示名字
-    if (method === 'names') return this.convNames();
-    const gate = this.gate;
-    if (!gate) throw new Error('QQ 监听配置不可用(装配层没提供 gate 数据面)');
-    if (method === 'get') return gate.roster();
-    if (method === 'set') {
-      const coerce = (raw: unknown, field: string): QQRosterEntry[] => {
-        if (raw === undefined || raw === null) return [];
-        if (!Array.isArray(raw)) throw new Error(`${field}必须是数组`);
-        const out: QQRosterEntry[] = [];
-        const seen = new Set<number>();
-        for (const item of raw) {
-          if (!item || typeof item !== 'object') throw new Error(`${field}的每一项必须是{id,enabled}对象`);
-          const rec = item as Record<string, unknown>;
-          const id = Number(rec.id);
-          if (!Number.isInteger(id) || id <= 0) {
-            throw new Error(`${field}的每一项id必须是>0的整数,收到: ${String(rec.id)}`);
-          }
-          if (seen.has(id)) throw new Error(`${field}里号码${id}重复`);
-          seen.add(id);
-          // 群卡上的「看图」勾选框;私聊不认这一格。缺省(旧客户端/旧配置)不写,保持 true。
-          const attach = typeof rec.attachImages === 'boolean' ? rec.attachImages : undefined;
-          out.push({
-            id,
-            enabled: rec.enabled !== false,
-            ...(field === 'groups' && attach !== undefined ? { attachImages: attach } : {}),
-          });
-        }
-        return out;
-      };
-      const groups = coerce(args[0], 'groups');
-      const privates = coerce(args[1], 'privates');
-      const result = gate.setRoster(groups, privates);
-      this.log.warn('QQ监听配置已修改', { groups, privates });
-      return { ok: true, result, config: gate.roster() };
-    }
-    throw new Error(`未知面板方法: roster.${method}`);
-  }
-
-  /** 事件历史按会话分组(读事件库 source=qq;World 未启动时不可用) */
-  private async invokeEvents(method: string, args: unknown[]): Promise<unknown> {
-    if (method === 'names') return this.convNames();
-    if (method !== 'list') throw new Error(`未知面板方法: events.${method}`);
-    const store = this.host?.store;
-    if (!store) throw new Error('QQ World 未启动,事件历史不可用');
-    const opts = (args[0] ?? {}) as { conv?: unknown; limit?: unknown };
-    const all = store.range({ source: EVENT_SOURCE });
-    const convMap = new Map<string, { kind: string; id: number; count: number; lastTs: string }>();
-    for (const e of all) {
-      const c = e.meta?.conv as { kind?: string; id?: number } | undefined;
-      if (!c || (c.kind !== 'group' && c.kind !== 'private') || c.id === undefined) continue;
-      const key = `${c.kind}:${Number(c.id)}`;
-      const cur = convMap.get(key);
-      if (cur) { cur.count++; cur.lastTs = e.ts; }
-      else convMap.set(key, { kind: c.kind, id: Number(c.id), count: 1, lastTs: e.ts });
-    }
-    const conversations = [...convMap.values()].sort((a, b) => (a.lastTs < b.lastTs ? 1 : -1));
-
-    const convRaw = typeof opts.conv === 'string' ? opts.conv.trim() : '';
-    let events = all;
-    const m = convRaw ? /^(group|private):(\d+)$/i.exec(convRaw) : null;
-    if (convRaw && !m) {
-      events = [];
-    } else if (m) {
-      const kind = m[1].toLowerCase();
-      const id = Number(m[2]);
-      events = all.filter((e) => {
-        const c = e.meta?.conv as { kind?: string; id?: number } | undefined;
-        return !!c && c.kind === kind && Number(c.id) === id;
-      });
-    }
-    const limit = Math.max(1, Math.min(2000, Number(opts.limit) || 300));
-    if (events.length > limit) events = events.slice(events.length - limit);
-    const lean = events.map((e) => ({
-      cursor: e.cursor,
-      type: e.type,
-      ts: e.ts,
-      text: e.text,
-      senderKey: e.senderKey,
-      senderName: (e.meta?.sender_name as string | undefined) ?? '',
-      conv: e.meta?.conv ?? null,
-    }));
-    return { conversations, events: lean, total: all.length };
+    return buildWebUiDecl(this.consoleContext());
   }
 
 
@@ -1954,7 +1246,14 @@ export class QQ2World implements World {
     const forwardSeg = msg.message.find((s) => s.type === 'forward');
     if (forwardSeg) {
       const resId = String(forwardSeg.data?.id ?? '');
-      if (resId) this.lookupForward(resId, msg.message_id, pushFollowUp);
+      if (resId && driver) {
+        lookupForward(
+          { host, driver, images: this.images, vision: this.vision },
+          resId,
+          msg.message_id,
+          pushFollowUp,
+        );
+      }
     }
 
     // 文件/语音**没赶上时限**的:先让消息本身出去,内容稍后作为单独事件到达
@@ -2163,289 +1462,6 @@ export class QQ2World implements World {
         host.log.warn('事件投递失败', { err: String(e) });
       }
     });
-  }
-
-  /** 解开 NapCat 记录与 OneBot 标准 node 段这两种外壳,拿到装着字段的那一层。 */
-  private unwrapNode(value: unknown): Record<string, unknown> {
-    const outer =
-      value !== null && typeof value === 'object'
-        ? (value as Record<string, unknown>)
-        : {};
-    const data = outer.data;
-    return outer.type === 'node' && data !== null && typeof data === 'object'
-      ? (data as Record<string, unknown>)
-      : outer;
-  }
-
-  /**
-   * 转发消息的单个节点(发言人+内容)。
-   *
-   * 内容段里的 `forward` **不算正文**:节点里只有一张转发卡片时,正文留空,由
-   * `expandForwardNodes` 往里走一层摊开(见那里的理由)。
-   *
-   * 图片段换成**带编号的文字段**(见 `forwardSegment`):否则框架只渲染成 `[图片]`,
-   * 她既看不见、也没有句柄去取 —— 他 2026-10-17 报的就是这个。
-   */
-  private renderForwardNode(value: unknown, sink?: ForwardImageSink): ForwardNode {
-    const n = this.unwrapNode(value);
-    const sender =
-      n.sender !== null && typeof n.sender === 'object'
-        ? (n.sender as Record<string, unknown>)
-        : {};
-    const uidValue = sender.user_id ?? n.user_id;
-    const uid =
-      typeof uidValue === 'string' || typeof uidValue === 'number'
-        ? uidValue
-        : undefined;
-    const nicknameValue = sender.nickname ?? sender.card ?? n.nickname;
-    const nickname =
-      typeof nicknameValue === 'string' && nicknameValue && nicknameValue !== PLACEHOLDER_NICKNAME
-        ? nicknameValue
-        : undefined;
-    const selfId = this.driver?.confirmedSelfId;
-    const isSelf = uid !== undefined && selfId !== undefined && String(uid) === String(selfId);
-    const name = isSelf ? '你' : (nickname ?? (uid !== undefined ? String(uid) : '?'));
-    const raw = n.content ?? n.message ?? n.raw_message;
-    const segs = Array.isArray(raw) ? (raw as Segment[]) : [];
-    const body =
-      typeof raw === 'string'
-        ? raw
-        : renderSegmentsPlain(
-            segs
-              .filter((seg) => seg.type !== 'forward')
-              .map((seg) => this.forwardSegment(seg, sink)),
-          );
-    return {
-      line: `${name}${uid !== undefined ? `(${uid})` : ''}: ${body}`,
-      body,
-      named: isSelf || nickname !== undefined,
-      time: typeof n.time === 'number' ? n.time : undefined,
-      userId: uid !== undefined ? String(uid) : undefined,
-      messageType: typeof n.message_type === 'string' ? n.message_type : undefined,
-    };
-  }
-
-  /**
-   * 转发节点里的一段:图片换成 `[图片 IMG-N]`,别的段原样返回。
-   *
-   * 为什么只给编号、不挂附件:附件随上下文每轮重发,一份转发十几张图会把她的上下文
-   * 压死;编号 + `qq2_get_image` 是按需取(见那条工具的说明)。字节仍会在后台取回来
-   * 落进取图库(`prefetchForwardImages`)—— 转发里那些 URL 会过期,等她要时再抓就晚了。
-   *
-   * 没有取图库/视觉、或已经到单次上限时,保持框架的 `[图片]`:不给她一个取不回来的编号。
-   */
-  private forwardSegment(seg: Segment, sink?: ForwardImageSink): Segment {
-    if (seg.type !== 'image' || !sink) return seg;
-    if (sink.images.length >= MAX_FORWARD_IMAGES) {
-      sink.skipped += 1;
-      return seg;
-    }
-    const data = (seg.data ?? {}) as Record<string, unknown>;
-    const url = extractImageUrl(data);
-    if (!url) return seg;
-    const gif = looksLikeGif(data);
-    const name = extractImageName(data);
-    const id = this.images
-      ? this.images.register(url, { gif, name })
-      : this.vision?.registerImage(url, { gif, name });
-    if (!id) return seg;
-    sink.images.push({ id, gif });
-    return { type: 'text', data: { text: `[图片 ${id}${gif ? '(GIF)' : ''}]` } };
-  }
-
-  /**
-   * 把转发里登记的图的字节取回来 **存进取图库**(不推事件、不进上下文)。
-   * 两个并发就够了:这是后台活,别跟她的正常收发抢带宽。
-   */
-  private prefetchForwardImages(picked: ForwardImage[]): void {
-    const images = this.images;
-    if (!images || !picked.length) return;
-    const queue = picked.slice();
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        const item = queue.shift();
-        if (!item) return;
-        await images.resolve(item.id).catch(() => undefined);
-      }
-    };
-    void Promise.all([worker(), worker()]);
-  }
-
-  /**
-   * 摊开一条转发记录的节点,**包括里面还套着的转发记录**。
-   *
-   * 「把一份合并转发再转发出去」在 QQ 里很常见。这时 NapCat 回的外层记录里,每个
-   * 节点的内容本身就是一段 `forward` —— 只看节点自己的段,就只能渲染出
-   * `[转发消息]`(她 2026-10-15 收到的那次:他转了两份记录,她看到两行空壳)。
-   * 好消息是 NapCat 4.18 会把内层内容**内联**在 `forward.data.content` 里,往里走
-   * 一层就是真话;没有内联内容的(老版本)留一句说明,别假装展开成功。
-   */
-  private expandForwardNodes(value: unknown, depth: number, sink?: ForwardImageSink): ForwardNode[] {
-    const node = this.renderForwardNode(value, sink);
-    const n = this.unwrapNode(value);
-    const raw = n.content ?? n.message;
-    const nested = Array.isArray(raw)
-      ? (raw as Segment[]).filter((seg) => seg.type === 'forward')
-      : [];
-    if (!nested.length) return [node];
-    const out: ForwardNode[] = [];
-    // 节点自己除了转发卡片以外还有话(正文+卡片混排)时,照常给一行;没有就整行省掉
-    if (node.body) out.push(node);
-    for (const seg of nested) {
-      const data = (seg.data ?? {}) as Record<string, unknown>;
-      const inner = Array.isArray(data.content) ? data.content : [];
-      const innerId = String(data.id ?? '');
-      const note = (text: string): ForwardNode => ({ line: text, body: text, named: true, note: true });
-      if (inner.length && depth < MAX_FORWARD_NEST) {
-        out.push(note(`(下面是转发里又套着的一份转发记录,${inner.length} 条)`));
-        for (const item of inner) out.push(...this.expandForwardNodes(item, depth + 1, sink));
-      } else if (inner.length) {
-        out.push(note(`(里面还套着一份转发记录,${inner.length} 条;层级太深,没往里展开)`));
-      } else {
-        out.push(note(`(里面套着一份转发记录,没能自动展开;id=${innerId})`));
-      }
-    }
-    return out;
-  }
-
-  /**
-   * NapCat 对「私聊合并转发被转发进群」只提供协议兼容路径:该路径下所有节点的
-   * 发言人一律填成转发者本人、昵称落回「QQ用户」占位,身份信息实质丢失。命中时
-   * 调用方去掉发言人前缀只留正文,并在标题注明身份未取到,避免把多人对话误读
-   * 成一个人的独白。
-   */
-  private forwardIdentityCollapsed(nodes: ForwardNode[]): boolean {
-    const real = nodes.filter((n) => !n.note);
-    if (real.length < 2 || real.some((n) => n.named)) return false;
-    const ids = new Set(real.map((n) => n.userId));
-    return ids.size === 1 && !ids.has(undefined);
-  }
-
-  private forwardMessages(data: unknown): unknown[] {
-    if (data === null || typeof data !== 'object') return [];
-    const response = data as Record<string, unknown>;
-    if (Array.isArray(response.messages)) return response.messages;
-    return Array.isArray(response.message) ? response.message : [];
-  }
-
-  /**
-   * NapCat目前会把私聊合并转发中bot自己的节点全部漏掉。事件库已经捕获了这些
-   * qq.self消息；只在协议结果完全没有自身节点时，按同一私聊和紧邻时间补回。
-   */
-  private recoverForwardSelfNodes(nodes: ForwardNode[]): ForwardNode[] {
-    const host = this.host;
-    const selfId = this.driver?.confirmedSelfId;
-    // 说明行不是协议里的话,不参与「有没有自身节点」与其后的时间窗判断
-    const real = nodes.filter((n) => !n.note);
-    if (!host || selfId === undefined || real.some((n) => n.userId === String(selfId))) {
-      return [];
-    }
-    const timed = real.filter(
-      (n): n is ForwardNode & { time: number } =>
-        n.messageType === 'private' && n.time !== undefined,
-    );
-    if (timed.length !== real.length || timed.length === 0) return [];
-    const peerIds = new Set(
-      timed.map((n) => n.userId).filter((id): id is string => Boolean(id)),
-    );
-    peerIds.delete(String(selfId));
-    if (peerIds.size !== 1) return [];
-    const peerId = Number([...peerIds][0]);
-    if (!Number.isSafeInteger(peerId)) return [];
-
-    const recoveryWindowSeconds = 120;
-    const from = Math.min(...timed.map((n) => n.time));
-    const to = Math.max(...timed.map((n) => n.time)) + recoveryWindowSeconds;
-    return host.store
-      .range({
-        source: EVENT_SOURCE,
-        senderKey: String(selfId),
-      })
-      .filter(
-        (event) =>
-          event.type === 'qq.self' &&
-          eventInConversation(event, { kind: 'private', id: peerId }) &&
-          Date.parse(event.ts) / 1000 >= from &&
-          Date.parse(event.ts) / 1000 <= to,
-      )
-      .filter((event) => {
-        const eventTime = Date.parse(event.ts) / 1000;
-        return timed.some(
-          (node) =>
-            eventTime >= node.time &&
-            eventTime <= node.time + recoveryWindowSeconds,
-        );
-      })
-      .map((event) => {
-        const marker = '] 你: ';
-        const markerAt = event.text.indexOf(marker);
-        const body = markerAt >= 0 ? event.text.slice(markerAt + marker.length) : event.text;
-        return {
-          line: `你(${selfId}): ${body} [本地记录补回]`,
-          body: `${body} [本地记录补回]`,
-          named: true,
-          time: Date.parse(event.ts) / 1000,
-          userId: String(selfId),
-          messageType: 'private',
-        };
-      });
-  }
-
-  /**
-   * 转发(合并转发)消息:异步用扩展动作 get_forward_msg 取具体内容,取到与否都
-   * 追加一条系统事件;不阻塞当前消息投递(同上,非阻塞延迟到达风格)。
-   */
-  private lookupForward(
-    resId: string,
-    ofMessageId: number | string,
-    pushFollowUp: PushFollowUp,
-  ): void {
-    const host = this.host;
-    const driver = this.driver;
-    if (!host || !driver) return;
-    void driver.callApi('get_forward_msg', { message_id: resId }).then(
-      (data) => {
-        const sink: ForwardImageSink = { images: [], skipped: 0 };
-        const nodes = this.forwardMessages(data).flatMap((m) => this.expandForwardNodes(m, 0, sink));
-        const collapsed = this.forwardIdentityCollapsed(nodes);
-        const recovered = this.recoverForwardSelfNodes(nodes);
-        const all = [...nodes, ...recovered];
-        const shown = all.slice(0, MAX_FORWARD_LINES);
-        const lines = shown
-          .map((node, order) => ({ node, order }))
-          .sort((a, b) =>
-            a.node.time !== undefined && b.node.time !== undefined
-              ? a.node.time - b.node.time || a.order - b.order
-              : a.order - b.order,
-          )
-          .map(({ node }) => (collapsed && !node.named ? node.body : node.line));
-        if (all.length > shown.length) {
-          lines.push(`(一共 ${all.length} 条,只列了前 ${shown.length} 条)`);
-        }
-        if (sink.skipped) {
-          lines.push(`(这份转发里还有 ${sink.skipped} 张图没给编号:一次最多 ${MAX_FORWARD_IMAGES} 张)`);
-        }
-        const body = lines.length ? lines.join('\n') : '(转发记录是空的)';
-        const header = collapsed
-          ? `[系统] #${ofMessageId} 引用的转发消息展开如下(里面的发言人身份没能取到,可能是多个人在说话):`
-          : `[系统] #${ofMessageId} 引用的转发消息展开如下:`;
-        pushFollowUp({
-          type: 'qq.forward',
-          text: `${header}\n${body}`,
-          meta: { forward_id: resId },
-        })
-          // 正文先出去;图的字节随后在后台取回(编号已给她,要的时候用 qq2_get_image)
-          .then(() => this.prefetchForwardImages(sink.images))
-          .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-      },
-      (err) => {
-        pushFollowUp({
-          type: 'qq.forward',
-          text: `[系统] #${ofMessageId} 转发的消息没能展开:${err instanceof Error ? err.message : String(err)}`,
-          meta: { forward_id: resId },
-        }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-      },
-    );
   }
 
   private handleRecall(ev: OneBotEvent, gid: number): void {
@@ -2658,1012 +1674,62 @@ export class QQ2World implements World {
     return { mid };
   }
 
-  /**
-   * 实际发送到目标会话。正文先按 `src/split.ts` 拆句,逐条发出(条与条之间留间隔);
-   * 只有图没有正文时就是一条。引用与图片只挂首条——每句都挂一次引用会刷屏。
-   *
-   * **语音条是另一回事**:它是**独立的一条消息**(OneBot 的 `record` 段,不带文字/图片/引用),
-   * 所以给了 `voice` 就只发它一条,拆句不参与。
-   *
-   * 「分批发」这件事以前靠她自己记(他嘱咐过很多次,一次重启就没了),现在由这里机械执行:
-   * 她照旧写一整段草稿。
-   *
-   * 回录按**每条**一条 `qq.self` 事件,各带自己的平台消息号:她以后能引用其中任何一条,
-   * 历史里看到的也是她真正发出去的样子,而不是把一段压成一条。
-   *
-   * 仅发送前未连接/桥明确拒绝允许首条重试。超时、断线都不能证明没发出去。
-   * 未拿到消息号就停下后续分条；回录失败也不能把桥确认降格成发送失败。
-   */
-  private async sendToTarget(
-    target: Conv,
-    opts: {
-      text: string;
-      replyMessageId?: number | string;
-      imageRef?: string;
-      imageBytes?: Uint8Array;
-      imageMime?: string;
-      /** 语音条:字节 + (可选)它已有的句柄(句柄只影响回录时怎么记) */
-      voice?: { bytes: Uint8Array; mime: string; ref?: string };
-    },
-  ): Promise<string> {
+  /** 出站发送上下文，供 `world-send.ts` 与 `world-tools.ts` 共享。 */
+  private sendContext(): SendContext {
+    return {
+      host: this.host!,
+      driver: this.driver!,
+      timezone: this.timezone,
+      splitCfg: this.cfg.split,
+      files: this.files,
+      log: this.log,
+      knownMessages: this.knownMessages,
+      pendingSelfSentIds: this.pendingSelfSentIds,
+      convLabel: (conv) => this.convLabel(conv),
+      targetDesc: (target) => this.targetDesc(target),
+      resolveTarget: (to, replyToId) => this.resolveTarget(to, replyToId),
+    };
+  }
+
+  private async sendToTarget(target: Conv, opts: SendPartsOptions): Promise<string> {
     return (await this.sendParts(target, opts)).receipt;
   }
 
-  /** 发送的实现,连同**每一条的平台消息号**一起回(`qq2_say` 要按条报给她)。 */
-  private async sendParts(
-    target: Conv,
-    opts: {
-      text: string;
-      replyMessageId?: number | string;
-      imageRef?: string;
-      imageBytes?: Uint8Array;
-      imageMime?: string;
-      voice?: { bytes: Uint8Array; mime: string; ref?: string };
-    },
-  ): Promise<SendResult> {
-    const host = this.host!;
-    const driver = this.driver!;
-    let imageBase64: string | undefined;
-    if (opts.imageBytes) {
-      imageBase64 = Buffer.from(opts.imageBytes).toString('base64');
-    }
-
-    const splitCfg = this.cfg.split;
-    const chunks =
-      splitCfg?.enabled === false
-        ? (opts.text.trim() ? [opts.text] : [])
-        : splitForSending(opts.text, {
-          maxChunks: splitCfg?.maxChunks ?? SPLIT_DEFAULTS.maxChunks,
-          delimiter: sendSplitDelimiter(splitCfg),
-        });
-    if (!opts.voice && !imageBase64 && chunks.length === 0) {
-      return { state: 'failed', ids: [], receipt: '[发送失败] 拆分后没有可发送的正文，请重写草稿。' };
-    }
-    const parts: Array<{ text: string; image: boolean; reply: boolean; voice: boolean }> = opts.voice
-      ? [{ text: '', image: false, reply: false, voice: true }]
-      : chunks.length
-        ? chunks.map((text, i) => ({ text, image: i === 0 && !!imageBase64, reply: i === 0, voice: false }))
-        : [{ text: '', image: !!imageBase64, reply: true, voice: false }];
-    const intervalMs = Math.max(0, splitCfg?.intervalMs ?? SPLIT_DEFAULTS.intervalMs);
-    const action = target.kind === 'group' ? 'send_group_msg' : 'send_private_msg';
-
-    const sentIds: string[] = [];
-    const recordWarnings: string[] = [];
-    for (let i = 0; i < parts.length; i += 1) {
-      const part = parts[i]!;
-      if (i > 0 && intervalMs > 0) await delay(intervalMs);
-      const message = buildOutgoing({
-        text: part.text,
-        reply_to_message_id: part.reply ? opts.replyMessageId : undefined,
-        image_base64: part.image ? imageBase64 : undefined,
-        ...(part.voice && opts.voice ? { record_base64: Buffer.from(opts.voice.bytes).toString('base64') } : {}),
-      });
-      const params =
-        target.kind === 'group' ? { group_id: target.id, message } : { user_id: target.id, message };
-      let data: { message_id?: number | string };
-      try {
-        data = (await driver.callApi(action, params, SEND_TIMEOUT_MS)) as typeof data;
-      } catch (e) {
-        const why = e instanceof Error ? e.message : String(e);
-        const failed = definitelyNotSent(e);
-        if (failed && i === 0) throw e;
-        return {
-          state: failed ? 'failed' : 'unknown',
-          receipt:
-            `[${failed ? '发送失败' : '未知'} → ${this.targetDesc(target)}] 第 ${i + 1}/${parts.length} 条${failed ? '被拒绝或未提交' : '结果未知，可能已经送达'}: ${why}\n`
-            + `桥确认: ${sentIds.join(' ') || '无'}；后续 ${parts.length - i - 1} 条未提交。\n`
-            + (failed ? '别重发整份草稿；核对后仅补未提交的部分。' : '没有自动重试；别重发，也别换成语音或文字再发同样内容。先核对 QQ 实际聊天记录；本地历史缺失不能证明未送达。')
-            + recordWarnings.join(''),
-          ids: sentIds,
-        };
-      }
-      const messageId = data?.message_id;
-      if (!(typeof messageId === 'number' && Number.isFinite(messageId))
-        && !(typeof messageId === 'string' && /^-?\d+$/.test(messageId))) {
-        return {
-          state: 'queued', ids: sentIds,
-          receipt: `[已入队 → ${this.targetDesc(target)}] 第 ${i + 1}/${parts.length} 条桥已受理，但未返回消息号，尚未确认发送完成。\n`
-            + `桥确认: ${sentIds.join(' ') || '无'}；后续 ${parts.length - i - 1} 条未提交。别重发；先核对 QQ 实际聊天记录。`
-            + recordWarnings.join(''),
-        };
-      }
-      sentIds.push(`#${messageId}`);
-
-      // 回录正文:文字 + (如有)图片/语音标记,保证自己发的图与语音在历史里也可见。
-      // 行首保留平台消息号,使历史查询结果可引用自身消息。
-      const imgMark = part.image && opts.imageRef ? `[图片: ${opts.imageRef}]` : '';
-      const voiceMark = part.voice ? `[语音${opts.voice?.ref ? `: ${opts.voice.ref}` : ''}]` : '';
-      const selfBody = [part.text, imgMark, voiceMark].filter(Boolean).join(' ');
-      const idTag = messageId !== undefined ? `#${messageId} ` : '';
-      try {
-        const { selfId: confirmedSelfId, senderKey, meta } = confirmedSender(driver);
-        const sentSeq = driver.connectionSeq;
-        const env = await host.pushEvent(
-          {
-            type: 'qq.self',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
-            text: `${idTag}[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: ${selfBody}`,
-            // 发出去的附件按句柄或字节附在自己这条记录上:时间线与吃图的模型都看得到发了什么。
-            // 语音是**新合成的字节**(没有现成句柄),就按字节附——core 落成 log: 句柄,她以后能取回。
-            ...(part.image && opts.imageBytes && parseImageId(opts.imageRef ?? '')
-              ? { blobs: [{ bytes: opts.imageBytes, mime: opts.imageMime ?? 'image/jpeg', fallbackText: '你发出的图片' }] }
-              : part.image && opts.imageRef
-                ? { blobs: [{ handle: opts.imageRef, fallbackText: '你发出的图片' }] }
-                : part.voice && opts.voice
-                  ? {
-                      blobs: [
-                        opts.voice.ref
-                          ? { handle: opts.voice.ref, fallbackText: '你发出的语音' }
-                          : { bytes: opts.voice.bytes, mime: opts.voice.mime, fallbackText: '你发出的语音' },
-                      ],
-                    }
-                  : {}),
-            senderKey,
-            meta: { message_id: messageId, ...meta, conv: target },
-          },
-          { deliver: false },
-        );
-        // 自己发出去的也进索引并记录当前连接确认的实际账号；若登录回包尚未到达，先记入待回填表并在后续引用时允许 get_msg 补判
-        if (messageId !== undefined) {
-          const midKey = String(messageId);
-          this.knownMessages.set(midKey, {
-            conv: target,
-            ts: env.ts,
-            ...(confirmedSelfId !== undefined ? { senderId: String(confirmedSelfId) } : {}),
-          });
-          if (confirmedSelfId === undefined) {
-            this.pendingSelfSentIds.set(midKey, sentSeq);
-          }
-        }
-      } catch (e) {
-        const why = e instanceof Error ? e.message : String(e);
-        recordWarnings.push(`\n#${messageId} 桥已确认，但本地回录失败: ${why}。别重发。`);
-        this.log.warn('QQ 桥已确认，本地回录失败', { messageId, error: why });
-      }
-    }
-    // 语音那条路每次只发一条(多句由 qq2_say 自己分条循环),所以这里最多是「拆 N 条」。
-    const barNote = parts[0]?.voice ? '(语音)' : parts.length > 1 ? `(拆 ${parts.length} 条)` : '';
-    return {
-      state: 'confirmed',
-      receipt: `[桥确认 ${sentIds.join(' ')} → ${this.targetDesc(target)}${barNote}] 桥已返回消息号，不代表对方已读。${recordWarnings.join('')}`,
-      ids: sentIds,
-    };
+  private sendParts(target: Conv, opts: SendPartsOptions): Promise<SendResult> {
+    return sendPartsToTarget(this.sendContext(), target, opts);
   }
 
-
   /**
-   * 工具名一律 `qq2_` 起头。内建 qq World 的 `qq_draft`/`qq_confirm`/`qq_read_history`/
-   * `qq_grep_history`/`qq_view_image` 已占用这些名字,而 `check:extension` 是拿**全部内建
-   * World 的工具名**做重名检查的(`scripts/extension-check.ts` 的 `collectToolNames`),
-   * 撞名的包装不上。历史工具那份是框架给的(不抄 209 行),创建后只改名。
-   *
-   * 每个工具的名字/描述/参数/标签只有一份,在上面的 `*_DECL` 里;这里只补 handler。
-   * `describe.tools` 取 `QQ2_TOOL_DECLS`,下面的 if 决定它此刻返回哪一个子集 —— **改这里的
-   * 条件就要同时改 describe 里列的那些名字**,否则 `check:extension` 会说漏了工具。
+   * 工具名一律 `qq2_` 起头；处理器实现拆分在 `world-tools.ts`，
+   * 静态声明与顺序统一取自 `tool-decls.ts` (`QQ2_TOOL_DECLS`)。
    */
   tools(): ToolDef[] {
-    // 0.2.0 起框架那份历史工具多要两项:时间参数按本地时区读、以及 `#编号 → 首次见到的时刻`。
-    const history = createHistoryTools({
-      source: EVENT_SOURCE,
-      host: () => this.host,
-      messageTs: (mid) => this.knownMessages.get(mid)?.ts,
+    return buildWorldTools({
       timezone: this.timezone,
-    })
-      .map((tool) => ({ ...tool, name: renameQqTool(tool.name) }));
-    const list = [
-      this.modeTool(),
-      this.draftTool(),
-      this.confirmTool(),
-      this.sayTool(),
-      ...history,
-    ];
-    // 看图追问依赖 IMG-N(外挂视觉),随视觉出现/消失
-    if (this.vision) list.push(this.viewImageTool());
-    // 按编号取回旧图:两条路各自有取字节的能力,哪条在就挂哪条;都不在就不摆这个工具
-    if (this.vision || this.images) {
-      list.push(this.getImageTool());
-      // 标签库要有图才谈得上贴标签;没有 dataDir 时整个标签库不建。
-      if (this.labels) list.push(this.imageTagTool(), this.imagesTool());
-    }
-    // 读文件只有文件库在时才有意义(它也是「够不着盘上那个目录」的补丁)
-    if (this.files) list.push(this.readFileTool());
-    if (this.files || this.images || this.vision) list.push(this.getAttachmentTool());
-    return list;
+      getVoiceCfg: () => this.cfg.voice,
+      vision: this.vision,
+      images: this.images,
+      files: this.files,
+      labels: this.labels,
+      say: this.say,
+      knownMessages: this.knownMessages,
+      host: () => this.host,
+      driver: () => this.driver,
+      log: () => this.log,
+      getPendingDraft: () => this.pendingDraft,
+      setPendingDraft: (draft) => { this.pendingDraft = draft; },
+      getSendingDraft: () => this.sendingDraft,
+      setSendingDraft: (sending) => { this.sendingDraft = sending; },
+      getLastSendReceipt: () => this.lastSendReceipt,
+      setLastSendReceipt: (receipt) => { this.lastSendReceipt = receipt; },
+      setMode: (mode) => this.setMode(mode),
+      currentDigestMinutes: () => this.currentDigestMinutes(),
+      setDigestMinutes: (minutes) => this.setDigestMinutes(minutes),
+      targetDesc: (target) => this.targetDesc(target),
+      resolveTarget: (to, replyToId) => this.resolveTarget(to, replyToId),
+      resolveReplyMessageId: (replyTo) => this.resolveReplyMessageId(replyTo),
+      sendParts: (target, opts) => this.sendParts(target, opts),
+      sendFile: (target, file) => sendFileToTarget(this.sendContext(), target, file),
+    });
   }
-
-  /**
-   * 群聊模式开关。四态,全局一套,只作用于群会话;写回配置,重启后仍在同一档。
-   * 回执里把这一档的规矩当场说给她——她能选的只是档位,得同时知道这个档位意味着什么。
-   * 压缩挡还多一个 `minutes`:她可以顺手把窗口改掉(与模式一起写回配置)。
-   */
-  private modeTool(): ToolDef {
-    return {
-      ...MODE_DECL,
-      handler: async (args) => {
-        const rawMode = args.mode;
-        const mode = normalizeQQMode(rawMode);
-        if (!mode) return `[bad input] mode must be one of ${QQ_MODES.join(', ')}`;
-        const rawMinutes = args.minutes;
-        if (rawMinutes !== undefined) {
-          const n = Number(rawMinutes);
-          if (!Number.isFinite(n) || n <= 0 || n > 1440) {
-            return '[bad input] minutes must be a positive number of minutes (up to 1440)';
-          }
-          this.setDigestMinutes(n);
-        }
-        this.setMode(mode);
-        const mergedNote = rawMode === 'focus' ? '（原专注档已合并进攒批档）' : '';
-        const period = `现在每 ${this.currentDigestMinutes()} 分钟结一次账。`;
-        return `[mode → ${MODE_LABEL[mode]}(${mode})]${mergedNote} ${MODE_RECEIPT[mode]}`
-          + `${mode === 'digest' || rawMinutes !== undefined ? ` ${period}` : ''}`;
-      },
-    };
-  }
-
-  private draftTool(): ToolDef {
-    return {
-      ...DRAFT_DECL,
-      handler: async (args, ctx) => {
-        const host = this.host;
-        const driver = this.driver;
-        if (!host || !driver) return '[tool failed] QQ module not started';
-        if (this.sendingDraft) return DRAFT_SEND_IN_PROGRESS;
-        const rawText = typeof args.text === 'string' ? args.text : '';
-        const imageArg =
-          typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
-        const fileArg = typeof args.file === 'string' ? args.file.trim() : '';
-        if (args.file != null && !fileArg) return '[bad input] file must be a FILE-N, log: or mem: reference';
-        if (!fileArg && args.filename != null) return '[bad input] filename requires file';
-        if (!rawText.trim() && !imageArg && !fileArg) return '[bad input] provide text, image or file';
-        // 纯空白正文视为不带字(避免只发图时混进一个空白 text 段)
-        const text = rawText.trim() ? rawText : '';
-
-        const toArg = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
-        const replyToId =
-          args.reply_to !== undefined && args.reply_to !== null && String(args.reply_to) !== ''
-            ? String(args.reply_to).trim().replace(/^#/, '')
-            : undefined;
-        if (fileArg && (!toArg || text || imageArg || replyToId !== undefined)) {
-          return '[bad input] a file draft requires an explicit to and cannot include text, image or reply_to';
-        }
-
-        const target = this.resolveTarget(toArg, replyToId);
-        if ('error' in target) return `[send failed] ${target.error}`;
-
-        const rep = this.resolveReplyMessageId(args.reply_to);
-        if ('error' in rep) return `[send failed] ${rep.error}`;
-
-        // 引用回复必须与发送目标同会话(否则 reply 段带的是别会话的 message_id)
-        if (replyToId !== undefined) {
-          const replyConv = this.knownMessages.get(replyToId)?.conv;
-          if (replyConv && !sameConversation(replyConv, target)) {
-            return `[send failed] #${replyToId} is not in ${this.targetDesc(target)}; cannot quote-reply across conversations`;
-          }
-        }
-
-        // 图片:句柄走 host.blob;IMG-N 走图片库/视觉缓存。都当场确认取得到,
-        // 并用字节内容弹出已有的识别描述作为 preview(省一次 qq2_view_image)。
-        let imageRef: string | undefined;
-        let previewLine = '';
-        let file: PendingDraft['file'];
-        if (fileArg) {
-          const original = await this.readDraftFile(fileArg, args.filename, host);
-          // 读取期间可能确认了上一份草稿，复检通过后才复制字节。
-          if (this.sendingDraft) return DRAFT_SEND_IN_PROGRESS;
-          if ('error' in original) return original.error;
-          // mem: 可以改写。确认时上传起草时核对过的这份字节。
-          file = { name: original.name, bytes: Buffer.from(original.bytes) };
-          previewLine = `File: ${file.name} (${formatBytes(file.bytes.byteLength)})`;
-        }
-        if (imageArg) {
-          const imgId = parseImageId(imageArg);
-          if (imgId) {
-            const got = await this.readStoredImage(imgId);
-            if (!got) return `[send failed] ${imageNotFound(imgId)}`;
-            if (!got.mime.startsWith('image/')) return `[send failed] ${imgId} is ${got.mime}, not an image`;
-            imageRef = imgId;
-            const desc = this.vision?.descriptionByHash(createHash('sha256').update(got.bytes).digest('hex'));
-            previewLine = desc
-              ? `[will send image: ${imgId} — cached description: ${desc}]`
-              : `[will send image: ${imgId}]`;
-          } else {
-            const got = host.blob(imageArg);
-            if (!got) return `[send failed] no blob for ${imageArg}; use an IMG-N, a log: handle from a [blob ...] line, or a mem: handle from your workspace`;
-            // 原 GIF 等原件交接句柄以 application/octet-stream 落库，按文件头字节识别是不是图
-            const mime = detectImageMime(got.bytes) ?? got.mime;
-            if (!mime.startsWith('image/')) return `[send failed] ${imageArg} is ${got.mime}, not an image`;
-            imageRef = imageArg;
-            const desc = this.vision?.descriptionByHash(createHash('sha256').update(got.bytes).digest('hex'));
-            previewLine = desc
-              ? `[will send image: ${imageArg} — cached description: ${desc}]`
-              : `[will send image: ${imageArg}]`;
-          }
-        }
-
-        this.pendingDraft = { target, text, replyMessageId: rep.mid, imageRef, file };
-        this.lastSendReceipt = null;
-
-        // 排出当下已积、尚未投递的QQ会话事件(consume-once)。正文不能伪装成
-        // draft 工具结果:交回 loop 按常规投递,本轮下一次推理前它们就在眼前,
-        // 要不要据此改口由 agent 决定。
-        const drained = await host.drainPendingEvents((e) => e.source === EVENT_SOURCE);
-        ctx.queueExternalEvents?.(drained);
-
-        const lines = [`[draft staged → ${this.targetDesc(target)}]`];
-        if (!file) lines.push(text ? `Text: ${text}` : '(image only, no text)');
-        if (previewLine) lines.push(previewLine);
-        lines.push(
-          '',
-          drained.length > 0
-            ? `${drained.length} message(s) arrived while staging; they are queued for delivery.`
-            : 'No messages arrived while staging.',
-          'Review once, then call confirm(decision="send") to send or confirm(decision="cancel") to discard. An unconfirmed draft is dropped at end of turn.',
-        );
-        return lines.join('\n');
-      },
-    };
-  }
-
-  private async readDraftFile(
-    ref: string,
-    filename: unknown,
-    host: WorldHost,
-  ): Promise<{ name: string; bytes: Uint8Array } | { error: string }> {
-    const fileId = /^FILE-\d+$/i.test(ref) ? ref.toUpperCase() : undefined;
-    if (!fileId && !/^(?:log|mem):.+$/.test(ref)) {
-      return { error: '[bad input] file must be a FILE-N, log: or mem: reference' };
-    }
-    const name = typeof filename === 'string' ? filename.trim() : '';
-    if (!fileId && !name) return { error: '[bad input] filename is required for an attachment handle' };
-    let original: { bytes: Uint8Array; name?: string } | null | undefined;
-    try {
-      original = fileId ? await this.files?.readOriginal(fileId) : host.blob(ref);
-    } catch (e) {
-      return { error: `[send failed] 无法读取文件: ${e instanceof Error ? e.message : String(e)}` };
-    }
-    if (!original) return { error: '[send failed] 文件原件不可用，请检查附件句柄或 QQ2 文件缓存。' };
-    const displayName = filename == null ? original.name : name;
-    // 两个桥接端都接收显示名。只传一个文件名，避免被平台解释为路径。
-    if (!displayName || /[<>:"/\\|?*\x00-\x1f\x7f]/.test(displayName) || /[. ]$/.test(displayName)
-      || Buffer.byteLength(displayName, 'utf8') > 255) {
-      return { error: '[bad input] filename must be a valid filename of at most 255 UTF-8 bytes, with no path' };
-    }
-    if (!original.bytes.byteLength || original.bytes.byteLength > MAX_OUTGOING_FILE_BYTES) {
-      return { error: '[send failed] 文件必须非空，且不能超过 10 MiB。' };
-    }
-    return { name: displayName, bytes: original.bytes };
-  }
-
-  private async sendFileToTarget(
-    target: Conv,
-    file: NonNullable<PendingDraft['file']>,
-    host: WorldHost,
-    driver: OneBotDriver,
-  ): Promise<string> {
-    const dest = this.targetDesc(target);
-    const allowed = this.resolveTarget(`${target.kind}:${target.id}`, undefined);
-    if ('error' in allowed) {
-      return `[发送失败 → ${dest}] 目标已不在监听名单，文件草稿已作废。请从监听名单选择收件人，重新起草。`;
-    }
-
-    const action = target.kind === 'group' ? 'upload_group_file' : 'upload_private_file';
-    const recipient = target.kind === 'group' ? { group_id: target.id } : { user_id: target.id };
-    let data: { file_id?: unknown } | null;
-    try {
-      data = await driver.callApi(action, {
-        ...recipient,
-        file: `base64://${file.bytes.toString('base64')}`,
-        name: file.name,
-      }, FILE_SEND_TIMEOUT_MS) as typeof data;
-    } catch (e) {
-      if (e instanceof OneBotNotConnectedError) throw e;
-      const why = (e instanceof Error ? e.message : String(e))
-        .replace(/base64:\/\/[A-Za-z0-9+/=]+/g, '[文件数据]').slice(0, 400);
-      if (e instanceof Error && 'retcode' in e && e.retcode === RETCODE_UNSUPPORTED_ACTION) {
-        return `[发送失败 → ${dest}] 当前 OneBot 桥不支持 ${action}，未上传文件。\n${why}`;
-      }
-      // Bridge errors can occur after the bytes were uploaded or the chat post was submitted.
-      return `[未知 → ${dest}] 文件「${file.name}」未拿到成功回执: ${why}\n先核对 QQ 聊天记录或群文件，别直接重发。`;
-    }
-
-    const fileId = typeof data?.file_id === 'string' ? data.file_id.trim() : '';
-    if (!fileId) {
-      return `[已入队 → ${dest}] 桥已受理文件「${file.name}」，但未返回文件 ID。先核对 QQ，别直接重发。`;
-    }
-    const fileLabel = `「${file.name}」（${formatBytes(file.bytes.byteLength)}）`;
-    const receipt = `[桥确认 → ${dest}] 桥已返回文件 ID，对应文件 ${fileLabel}。文件是否可见，以 QQ 聊天记录或群文件为准。`;
-    try {
-      const { senderKey, meta } = confirmedSender(driver);
-      await host.pushEvent({
-        type: 'qq.self',
-        source: EVENT_SOURCE,
-        ts: nowIso(this.timezone),
-        text: `[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: [桥已返回文件 ID] ${fileLabel}`,
-        senderKey,
-        meta: { conv: target, ...meta, file_id: fileId },
-      }, { deliver: false });
-    } catch {
-      return `${receipt}\n本地回录失败，别重发。`;
-    }
-    return receipt;
-  }
-
-  private confirmTool(): ToolDef {
-    return {
-      ...CONFIRM_DECL,
-      handler: async (args) => {
-        const host = this.host;
-        const driver = this.driver;
-        if (!host || !driver) return '[tool failed] QQ module not started';
-        if (this.sendingDraft) return DRAFT_SEND_IN_PROGRESS;
-        const draft = this.pendingDraft;
-        if (!draft) return this.lastSendReceipt
-          ? `${this.lastSendReceipt}\n[no draft to confirm; 上次回执，未重复提交]`
-          : '[no draft to confirm; draft one first]';
-
-        if (args.decision === 'cancel') {
-          this.pendingDraft = null;
-          return `[draft discarded (${this.targetDesc(draft.target)})]`;
-        }
-        if (args.decision === 'send') {
-          this.sendingDraft = true;
-          try {
-            if (draft.file) {
-              const receipt = await this.sendFileToTarget(draft.target, draft.file, host, driver);
-              if (this.pendingDraft === draft) this.pendingDraft = null;
-              this.lastSendReceipt = receipt;
-              return receipt;
-            }
-            // 图片草稿只记引用，发送时再取回字节。
-            let imageBytes: Uint8Array | undefined;
-            let imageMime: string | undefined;
-            if (draft.imageRef) {
-              const imgId = parseImageId(draft.imageRef);
-              if (imgId) {
-                const got = await this.readStoredImage(imgId);
-                if (!got) return `[send failed] ${imageNotFound(imgId)} (draft kept)`;
-                imageBytes = got.bytes;
-                imageMime = got.mime;
-              } else {
-                const got = host.blob(draft.imageRef);
-                if (!got) return `[send failed] blob ${draft.imageRef} is gone (draft kept)`;
-                imageBytes = got.bytes;
-                imageMime = detectImageMime(got.bytes) ?? got.mime;
-              }
-            }
-            const receipt = await this.sendToTarget(draft.target, {
-              text: draft.text,
-              replyMessageId: draft.replyMessageId,
-              imageRef: draft.imageRef,
-              imageBytes,
-              imageMime,
-            });
-            if (this.pendingDraft === draft) this.pendingDraft = null;
-            this.lastSendReceipt = receipt;
-            return receipt;
-          } catch (e) {
-            return `[send failed] ${e instanceof Error ? e.message : String(e)} (draft kept; confirm again to retry or cancel)`;
-          } finally {
-            this.sendingDraft = false;
-          }
-        }
-        return '[bad input] decision must be send or cancel';
-      },
-    };
-  }
-
-  /**
-   * 说话(`qq2_say`):把一段话念成**语音条**发出去。
-   *
-   * 三条边界写死在代码里,不靠她记:
-   * - **发不发由她决定**——这个工具只有她主动调才出声,没有「自动念」这种东西;
-   * - **群里能不能发由他决定**——`voice.groupEnabled` 关着时群里直接回绝(私聊不受影响);
-   * - **长话最多念 `maxBars` 条**(默认 2):先按句子切;装不下就回绝并让她改用文字
-   *   (不硬切词,也不假装念了)。
-   *
-   * 每条语音单发一条消息(语音条不能带文字/图片/引用);回执按条报出平台消息号,
-   * 并把音频按字节交回给她(core 落成 `log:` 句柄)——她以后想再发同一条就有句柄了。
-   */
-  private sayTool(): ToolDef {
-    return {
-      ...SAY_DECL,
-      handler: async (args) => {
-        const host = this.host;
-        const driver = this.driver;
-        if (!host || !driver) return '[tool failed] QQ module not started';
-
-        const cfg = this.cfg.voice;
-        if (cfg?.enabled === false) {
-          return '[voice off] 语音开关关着(worlds.qq2.voice.enabled),他说了才算。先用 qq2_draft 发文字。';
-        }
-        const text = String(args.text ?? '').trim();
-        if (!text) return '[bad input] text 不能为空';
-
-        const toArg = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
-        const target = this.resolveTarget(toArg, undefined);
-        if ('error' in target) return `[send failed] ${target.error}`;
-
-        // 群聊那道硬开关是他的:关着时她连试都不必试,回执要说得像人话,别像报错。
-        if (target.kind === 'group' && cfg?.groupEnabled !== true) {
-          return '群里发语音他还没打开(控制台的「QQ · 语音 → 允许在群聊里发语音」)。'
-            + '私聊可以发;群里先用 qq2_draft 发文字。';
-        }
-        if (!this.say) {
-          return '[tool failed] 这个部署没有接上嗓子(装配时没建合成器);先用 qq2_draft 发文字。';
-        }
-
-        const plan = planVoiceBars(text, {
-          maxCharsPerBar: cfg?.maxCharsPerBar ?? VOICE_DEFAULTS.maxCharsPerBar,
-          maxBars: cfg?.maxBars ?? VOICE_DEFAULTS.maxBars,
-        });
-        if ('tooLong' in plan) return `[not spoken] ${plan.tooLong}`;
-
-        const blobs: BlobInput[] = [];
-        const receipts: string[] = [];
-        const ids: string[] = [];
-        let spokenMs = 0;
-        for (let i = 0; i < plan.bars.length; i += 1) {
-          const bar = plan.bars[i]!;
-          const made = await this.say(bar);
-          if (!made.ok) {
-            // 回执是给她看的;这一行是给他查的(合成层拿不到 World 的 logger,在这里补)。
-            this.log.warn('语音合成没成', { kind: made.kind, detail: made.detail, chars: billableChars(bar) });
-            if (i === 0) return `[not spoken] ${made.error}`;
-            // 第一条已经出去了:不重发、不假装,如实说哪条没出来。
-            return `[spoken${ids.length ? ` ${ids.join(' ')}` : ''} → ${this.targetDesc(target)},`
-              + ` 第 ${i + 1}/${plan.bars.length} 条没合成出来: ${made.error}]\n`
-              + '已经发出去的那条别重发;剩下的改用文字发。';
-          }
-          try {
-            const sent = await this.sendParts(target, {
-              text: '',
-              voice: { bytes: made.bytes, mime: made.mime },
-            });
-            receipts.push(sent.receipt);
-            ids.push(...sent.ids);
-            if (sent.state !== 'confirmed') {
-              return `${receipts.join('\n')}\n后续 ${plan.bars.length - i - 1} 条语音未提交；别重发整段，也别直接换成文字补发。`;
-            }
-            spokenMs += made.ms;
-          } catch (e) {
-            const why = e instanceof Error ? e.message : String(e);
-            if (i === 0) return `[send failed] ${why}（语音没发出去,QQ 上什么也没有）`;
-            return `[spoken${ids.length ? ` ${ids.join(' ')}` : ''} → ${this.targetDesc(target)},`
-              + ` 第 ${i + 1}/${plan.bars.length} 条没发出去: ${why}]\n`
-              + '已经发出去的那条别重发;剩下的改用文字发。';
-          }
-          // 交回给她:core 把字节落成 log: 句柄,她以后能再发同一条 / 存进工作区
-          blobs.push({
-            bytes: made.bytes,
-            mime: made.mime,
-            name: `qq-voice-${i + 1}.mp3`,
-            fallbackText: '你发出的语音',
-          });
-        }
-
-        const secs = spokenMs > 0 ? `,${Math.round(spokenMs / 100) / 10} 秒` : '';
-        const note =
-          plan.bars.length > 1
-            ? `已念成 ${plan.bars.length} 条语音发到 ${this.targetDesc(target)}${secs}。`
-            : `已念成一条语音发到 ${this.targetDesc(target)}${secs}。`;
-        return {
-          text: `${receipts.join('\n')}\n${note}音频句柄在下面,要再发同一条就用它。`,
-          blobs,
-        };
-      },
-    };
-  }
-
-  /**
-   * 按编号把旧图取回来给她。**只读**:不登记、不落新盘、盘上有就不联网。
-   *
-   * 为什么要有它:`{dataDir}/qq-images/` 属部署数据目录,而她的文件工具钉在 `<部署>/workspace/`
-   * 上(`insideWorkspace` 拒越界),所以那堆自动留下来的图她一张也够不着。这条工具把字节递到
-   * 她手边,要不要留住由她自己的 `save_blob` 决定 —— World 不写 Memory,留哪张是她的判断。
-   */
-  /**
-   * 按段读一个已经落盘的 QQ 文件。
-   *
-   * 为什么要有它:文件住在**部署数据目录**(`qq-files/`),而她的文件工具钉在
-   * `<部署>/workspace/` 上(越界一律拒)、`read_file` 也只把 `blobs/` 下的当图交回 ——
-   * 所以那个目录里的东西她够不着。这个工具把**文字片段**递到她手边;
-   * **不回字节**(字节走了附件通道就会每轮重发,那是另一条账)。
-   */
-  private readFileTool(): ToolDef {
-    return {
-      ...READ_FILE_DECL,
-      handler: async (args) => {
-        const files = this.files;
-        if (!files) return '[tool failed] this World has no file store to read from';
-        const raw = String(args.file_id ?? '').trim();
-        const id = normalizeFileId(raw);
-        if (!/^FILE-\d+$/.test(id)) {
-          return `[bad input] file_id must look like a file id, e.g. FILE-3 (got "${raw}")`;
-        }
-        const offset = Number.isFinite(Number(args.offset)) ? Number(args.offset) : 1;
-        const limit = Number.isFinite(Number(args.limit)) ? Number(args.limit) : 200;
-        const got = files.read(id, offset, limit);
-        return got.failed ? { text: got.text, failed: true } : got.text;
-      },
-    };
-  }
-
-  private getImageTool(): ToolDef {
-    return {
-      ...GET_IMAGE_DECL,
-      handler: async (args) => {
-        const raw = String(args.image_id ?? '').trim();
-        const id = normalizeImageId(raw);
-        if (!/^IMG-\d+$/.test(id)) {
-          return `[bad input] image_id must look like an image id, e.g. IMG-3 (got "${raw}")`;
-        }
-        const original = args.original === true;
-        if (this.vision) return this.getImageViaVision(id, original);
-        if (this.images) return this.getImageViaLibrary(id, original);
-        return '[tool failed] this World has no image store to read from';
-      },
-    };
-  }
-
-  private getAttachmentTool(): ToolDef {
-    return {
-      ...GET_ATTACHMENT_DECL,
-      handler: async ({ attachment_id }) => {
-        const id = typeof attachment_id === 'string' ? attachment_id.trim().toUpperCase() : '';
-        if (!/^(IMG|FILE)-\d+$/.test(id)) {
-          return { text: '请提供完整的 QQ 附件编号，例如 IMG-3 或 FILE-8。', failed: true };
-        }
-        try {
-          const original = id.startsWith('FILE-')
-            ? await this.files?.readOriginal(id)
-            : await this.readOriginalImage(id);
-          if (!original) return { text: `取不到 ${id} 的原件。请检查编号或 QQ2 缓存。`, failed: true };
-          // Core 会把 image/* 附件送给视觉模型，原图交接使用二进制句柄。
-          const asBinary = original.mime.startsWith('image/') || isGif(original.bytes);
-          return {
-            text: `已取回 ${id} 的原件「${original.name}」（${formatBytes(original.bytes.byteLength)}）。可将下方 log: 句柄和文件名交给需要原件的工具。`,
-            blobs: [{ ...original, mime: asBinary ? 'application/octet-stream' : original.mime, fallbackText: `QQ 原件 ${id}` }],
-          };
-        } catch (err) {
-          return { text: `取回 ${id} 失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
-        }
-      },
-    };
-  }
-
-  /** `qq2_image_tag`:把一张图的 hash 与她的名字/类别写进标签库。 */
-  private imageTagTool(): ToolDef {
-    return {
-      ...IMAGE_TAG_DECL,
-      handler: async (args) => {
-        const raw = String(args.image_id ?? '').trim();
-        const id = parseImageId(raw);
-        if (!id) {
-          return `[bad input] image_id must look like an image id, e.g. IMG-3 (got "${raw}")`;
-        }
-        const label = typeof args.label === 'string' ? args.label : '';
-        if (!label.trim()) return '[bad input] label must not be empty';
-        const kind = normalizeKind(args.kind);
-        if (!kind) {
-          return `[bad input] kind must be one of ${IMAGE_KIND_IDS.join(', ')} (or 表情包/合影/信/截图/其他)`;
-        }
-        const labels = this.labels;
-        if (!labels) return '[tool failed] this World has no label store (no data directory)';
-        const hash = await this.hashOfImage(id);
-        if (!hash) {
-          return `[tag failed] ${id} has no stored bytes yet; wait for it to be fetched, or call qq2_get_image("${id}") first`;
-        }
-        const saved = typeof args.saved === 'string' && args.saved.trim() ? args.saved.trim() : undefined;
-        try {
-          const rec = labels.tag({ hash, imageId: id, label, kind, ...(saved ? { saved } : {}) });
-          return `[tagged] ${id} = ${rec.label} / ${kindLabel(rec.kind)}${rec.saved ? ` / ${rec.saved}` : ''}`
-            + `;同内容的 ${rec.imageIds.length} 个编号共用这条标签`;
-        } catch (e) {
-          return `[tag failed] ${e instanceof Error ? e.message : String(e)}`;
-        }
-      },
-    };
-  }
-
-  /** `qq2_images`:按词/类别列标签,或导出成可写进 `表情包.md` 的清单。 */
-  private imagesTool(): ToolDef {
-    return {
-      ...IMAGE_LIST_DECL,
-      handler: async (args) => {
-        const labels = this.labels;
-        if (!labels) return '[tool failed] this World has no label store';
-        const kindRaw = args.kind;
-        const kind = kindRaw === undefined ? undefined : normalizeKind(kindRaw);
-        if (kindRaw !== undefined && !kind) {
-          return `[bad input] kind must be one of ${IMAGE_KIND_IDS.join(', ')} (or 表情包/合影/信/截图/其他)`;
-        }
-        // 生成 md 时默认多给一些(200 条),不然大相册会被 50 条默认值悄悄截断。
-        const limit = Number.isFinite(Number(args.limit))
-          ? Number(args.limit)
-          : args.format === 'md'
-            ? 200
-            : undefined;
-        const rows = labels.list({
-          ...(typeof args.query === 'string' ? { query: args.query } : {}),
-          ...(kind ? { kind } : {}),
-          ...(limit ? { limit } : {}),
-        });
-        if (args.format === 'md') return labels.formatMd(rows);
-        if (!rows.length) {
-          return args.query || kind
-            ? '没有匹配的标签。'
-            : '还没有贴过标签。先用 qq2_image_tag 给表情包/合影等起个名字。';
-        }
-        const lines = rows.map((rec) => {
-          const id = rec.imageIds[rec.imageIds.length - 1] ?? '—';
-          return `- ${id} | ${rec.label} | ${kindLabel(rec.kind)}${rec.saved ? ` | ${rec.saved}` : ''}`;
-        });
-        return [`共 ${rows.length} 条:`, ...lines].join('\n');
-      },
-    };
-  }
-
-  /** 标签库要的 hash:取图库直接有;视觉那条要现算一次。 */
-  private async hashOfImage(id: string): Promise<string | undefined> {
-    if (this.images) {
-      const rec = this.images.get(id);
-      if (rec?.hash) return rec.hash;
-      if (rec) return (await this.images.resolve(id)).record.hash;
-      return undefined;
-    }
-    if (this.vision?.hasImage(id)) {
-      try {
-        const got = await this.vision.getImageBytes(id);
-        return got ? createHash('sha256').update(got.buffer).digest('hex') : undefined;
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
-  }
-
-  /** 按 IMG-N 从任一条图片路读原始字节(发送图片、给标签算 hash 用)。 */
-  private async readStoredImage(id: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
-    if (this.images) {
-      if (!this.images.has(id)) return null;
-      const cached = await this.images.readBytes(id);
-      if (cached) return cached;
-      const got = await this.images.resolve(id);
-      return got.bytes && got.mime ? { bytes: got.bytes, mime: got.mime } : null;
-    }
-    if (this.vision?.hasImage(id)) {
-      try {
-        const got = await this.vision.getImageBytes(id);
-        return got ? { bytes: got.buffer, mime: got.mime } : null;
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-
-  private async readOriginalImage(id: string): Promise<{ bytes: Uint8Array; mime: string; name: string } | null> {
-    const original = await this.readStoredImage(id);
-    if (!original) return null;
-    const name = this.images?.filename(id) ?? this.vision?.filename(id);
-    const detectedMime = detectImageMime(original.bytes);
-    const mime = detectedMime ?? original.mime;
-    const extension = detectedMime && MIME_EXT[detectedMime];
-    if (!extension) return { bytes: original.bytes, mime, name: name ?? `${id}.img` };
-    const ext = `.${extension}`;
-    const suffix = name ? extOf(name) : '';
-    if (name && (suffix === ext || (ext === '.jpg' && suffix === '.jpeg'))) return { bytes: original.bytes, mime, name };
-    const stem = name ? name.slice(0, name.length - suffix.length) : id;
-    return { bytes: original.bytes, mime, name: `${stem}${ext}` };
-  }
-
-  /** 取图库那条路:先读盘上那份(离线可),盘上没有才现取一次 —— 地址多半已过期,失败也照实回。 */
-  private async getImageViaLibrary(id: string, original: boolean): Promise<string | ToolOutcome> {
-    const images = this.images;
-    if (!images) return '[tool failed] no image library to read from';
-    if (!images.has(id)) return imageNotFound(id);
-    let got = await images.readBytes(id);
-    if (!got) {
-      const res = await images.resolve(id);
-      if (!res.bytes) return `[取回失败] ${res.text}`;
-      got = { bytes: res.bytes, mime: res.mime ?? 'image/jpeg' };
-    }
-    const preview = original ? undefined : images.readGifPreview(id, got.bytes);
-    return preview
-      ? attachImage(id, preview, 'image/png', images.describeId(id), true, {
-          bytes: got.bytes,
-          name: images.filename(id),
-        })
-      : attachImage(id, got.bytes, got.mime, images.describeId(id));
-  }
-
-  /** 辅助视觉那条路:它的缓存里也有原始字节(已下载读本地,否则现下载)。 */
-  private async getImageViaVision(id: string, original: boolean): Promise<string | ToolOutcome> {
-    const vision = this.vision;
-    if (!vision) return '[tool failed] no vision cache to read from';
-    if (!vision.hasImage(id)) return imageNotFound(id);
-    try {
-      const got = original ? await vision.getImageBytes(id) : await vision.getDisplayImage(id);
-      if (!got) return imageNotFound(id);
-      const isPreview = 'preview' in got && got.preview === true;
-      const orig = isPreview ? await vision.getImageBytes(id).catch(() => null) : null;
-      return attachImage(
-        id,
-        got.buffer,
-        got.mime,
-        undefined,
-        isPreview,
-        orig ? { bytes: orig.buffer, name: vision.filename(id) } : undefined,
-      );
-    } catch (e) {
-      return `[取回失败] ${e instanceof Error ? e.message : String(e)}`;
-    }
-  }
-
-  private viewImageTool(): ToolDef {
-    return {
-      ...VIEW_IMAGE_DECL,
-      handler: async (args) => {
-        const vision = this.vision;
-        if (!vision) return '[tool failed] auxiliary vision not configured';
-        const id = normalizeImageId(String(args.image_id ?? ''));
-        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
-        if (!prompt) return '[bad input] prompt must not be empty';
-        if (!vision.hasImage(id)) {
-          return `[bad input] image ${id} not found (may be from an earlier run or cleared)`;
-        }
-        try {
-          return await vision.ask(id, prompt);
-        } catch (e) {
-          return `[tool failed] ${e instanceof Error ? e.message : String(e)}`;
-        }
-      },
-    };
-  }
-}
-
-function extractImageUrl(data: Record<string, unknown>): string {
-  if (typeof data.url === 'string' && data.url) return data.url;
-  if (typeof data.file === 'string' && data.file) return data.file;
-  return '';
-}
-
-/** 使用 QQ 给出的文件名，跳过 URL、路径和协议端以哈希命名的占位值。 */
-function extractImageName(data: Record<string, unknown>): string | undefined {
-  for (const value of [data.name, data.filename, data.file]) {
-    if (typeof value !== 'string') continue;
-    const name = value.trim();
-    if (!name || name.length > 200 || /[<>:"/\\|?*\x00-\x1f\x7f]|\.$/.test(name)) continue;
-    if (/^(?:[a-f0-9]{32}|[a-f0-9]{64})(?:\.[a-z0-9]+)?$/i.test(name)) continue;
-    return name;
-  }
-  return undefined;
-}
-
-/** 渲染阶段的 GIF 提示仅依据 url/file 的 .gif 后缀。 */
-function looksLikeGif(data: Record<string, unknown>): boolean {
-  const gifExt = /\.gif(\?|#|$)/i;
-  const url = typeof data.url === 'string' ? data.url : '';
-  const file = typeof data.file === 'string' ? data.file : '';
-  return gifExt.test(url) || gifExt.test(file);
-}
-
-/** 归一化主agent写的图片ID:"IMG-3"/"img3"/"3" → "IMG-3" */
-function normalizeImageId(raw: string): string {
-  const m = raw.match(/(\d+)/);
-  return m ? `IMG-${m[1]}` : raw.trim();
-}
-
-/**
- * 只把**看起来就是图片编号**的输入当 IMG-N;`log:...` / `mem:...` 里也有数字,
- * 不能拿 normalizeImageId 去猜。
- */
-function parseImageId(raw: string): string | null {
-  const s = raw.trim();
-  if (!/^(?:img-?)?\d+$/i.test(s)) return null;
-  return normalizeImageId(s);
-}
-
-/** 在「[图片 …]」这类整行后面补一句;不是方括号行就另起一行。 */
-function withNote(text: string, note: string): string {
-  return text.endsWith(']') ? `${text.slice(0, -1)};${note}]` : `${text}\n${note}`;
-}
-
-function attachOffNote(id: string): string {
-  return `本群自动看图已关,要看用 qq2_get_image("${id}")`;
-}
-
-const GIF_PREVIEW_NOTE = '预览为 GIF 九宫图（从左到右、从上到下按顺序取帧）；保存或转发原 GIF 请用下方原件句柄，不要 save_blob 九宫图';
-
-/** 归一化文件编号,口径与图片一致:"FILE-3"/"file3"/"3" → "FILE-3" */
-function normalizeFileId(raw: string): string {
-  const m = raw.match(/(\d+)/);
-  return m ? `FILE-${m[1]}` : raw.trim();
-}
-
-/**
- * 限时等待:超时(或对方抛错)回 `null`,由调用方决定占位与稍后重取。
- *
- * 用它而不是 `Promise.race` 裸写,是因为要**清掉定时器** —— 否则每处理一条文件/语音
- * 就留一个挂着的 timer,量上来会拖住进程退出。
- */
-function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | null> {
-  return new Promise<T | null>((resolve) => {
-    const timer = setTimeout(() => resolve(null), Math.max(0, ms));
-    work.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      () => {
-        clearTimeout(timer);
-        resolve(null);
-      },
-    );
-  });
-}
-
-/**
- * 取不回时的那句话。说清"可能为什么"比一句 not found 有用:编号是跨重启接着走的,
- * 所以不认识一个编号,多半是它属于上一次运行、或缓存被清过。顺带教她怎么翻还有哪些。
- */
-function imageNotFound(id: string): string {
-  return `[not found] ${id} is not in the image store — the number is most likely from an earlier run, `
-    + 'or the cache was cleared. Try another id, or search the history for the ones that exist: '
-    + 'qq2_grep_history with pattern IMG-.';
-}
-
-function ensureGifFilename(id: string, name?: string): string {
-  if (!name) return `${id}.gif`;
-  const suffix = extOf(name);
-  if (suffix === '.gif') return name;
-  const stem = suffix ? name.slice(0, name.length - suffix.length) : name;
-  return `${stem || id}.gif`;
-}
-
-/** 原 GIF 的非视觉二进制附件句柄：不进视觉上下文，可直接 save_blob 保存真动图或传给 qq2_draft 发图。 */
-function gifOriginalAttachment(id: string, bytes: Uint8Array, name?: string): BlobInput {
-  const fileName = ensureGifFilename(id, name);
-  return {
-    bytes,
-    mime: 'application/octet-stream',
-    name: fileName,
-    fallbackText: `GIF 原件 ${id}（${fileName}，保存或转发动图请用此句柄，不要保存九宫图）`,
-  };
-}
-
-function imageAttachment(id: string, bytes: Uint8Array, mime: string, gifPreview = false): BlobInput {
-  return { bytes, mime, name: id, fallbackText: `图片 ${id}${gifPreview ? '（GIF 九宫图）' : ''}` };
-}
-
-/** 按编号取回一张图片或它的 GIF 预览（GIF 预览同时附原件二进制句柄，避免误存九宫图）。 */
-function attachImage(
-  id: string,
-  bytes: Uint8Array,
-  mime: string,
-  described?: string,
-  gifPreview = false,
-  gifOriginal?: { bytes: Uint8Array; name?: string },
-): ToolOutcome {
-  const head = described ?? `[图片 ${id}${mime === 'image/gif' ? '(GIF)' : ''} ${Math.round(bytes.byteLength / 1024)}KB]`;
-  const note = gifPreview
-    ? ` ${GIF_PREVIEW_NOTE}。若需直接以 image/gif 挂载给视觉模型，可设 original=true。`
-    : '';
-  const blobs: BlobInput[] = [imageAttachment(id, bytes, mime, gifPreview)];
-  if (gifPreview && gifOriginal) {
-    blobs.push(gifOriginalAttachment(id, gifOriginal.bytes, gifOriginal.name));
-  }
-  const saveTip = gifPreview && gifOriginal
-    ? '要留住真动图请用下方「GIF 原件」的 log: 句柄调用 save_blob 存成 .gif（不要存九宫图）。'
-    : '要留就用 save_blob 存进你的工作区;不存的话它只在这次上下文里。';
-  return {
-    text: `${head} 取回来了。${note} ${saveTip}`,
-    blobs,
-  };
-}
-
-/** 逐条发送之间的停顿(拆句用)。 */
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

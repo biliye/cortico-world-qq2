@@ -155,8 +155,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         en: 'Sends or discards the most recent draft.',
       },
       qq2_say: {
-        zh: '把一段话念成语音条发到一个会话;私聊一直可用,群里要他在控制台开过。',
-        en: 'Speaks a short text as a QQ voice bar to one conversation; private chats always work, groups only when the owner switched it on.',
+        zh: '把文字念成语音条发送。开启语音后可发私聊，群聊还需单独开启。',
+        en: 'Sends text as a QQ voice message when voice is enabled. Group chats require a separate switch.',
       },
       qq2_read_history: {
         zh: '读监听会话的历史消息:某条消息前后,或一段时间内,可按会话与发言人过滤。',
