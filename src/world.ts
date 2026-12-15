@@ -637,10 +637,10 @@ export class QQ2World implements World {
   private watchedPrivates: Set<number>;
 
   /**
-   * 已记录的 QQ 消息:平台 message_id → 所在会话、时间与是否由 bot 自己发出(内存索引,启动时从store重建)。
+   * 已记录的 QQ 消息:平台 message_id → 所在会话、时间与实际作者 QQ 号(内存索引,启动时从store重建)。
    * QQ 消息身份即平台自身的 message_id,不使用 core 事件游标。
    */
-  private knownMessages = new Map<string, { conv: Conv; ts: string; isSelf?: boolean }>();
+  private knownMessages = new Map<string, { conv: Conv; ts: string; senderId?: string }>();
   /** QQ号 → 最近见到的显示名(撤回/入退群/私聊寻址渲染用;同样从store重建) */
   private nameByUserId = new Map<string, string>();
 
@@ -654,10 +654,9 @@ export class QQ2World implements World {
   private cachedDynamicContext?: string;
 
   /**
-   * 消息处理串行链:所有消息严格按到达顺序处理。图片去重预判(precheckDup)
-   * 是每条消息内部的异步等待点,不排队会导致连续到达的消息乱序落库。
+   * 按会话隔离的消息串行链:同一会话内的消息严格保序，不同群聊/私聊互不阻塞。
    */
-  private msgChain: Promise<void> = Promise.resolve();
+  private convChains = new Map<string, Promise<void>>();
 
   constructor(cfg: QQWorldConfig, deps?: QQWorldDeps) {
     this.cfg = cfg;
@@ -1521,12 +1520,20 @@ export class QQ2World implements World {
   }
 
   /**
-   * 入队一条消息:严格按到达顺序处理(见msgChain字段注释)。单条消息内部
-   * 出错不冲垮后续消息——记录日志,链继续往下走。
+   * 按会话入队消息:同一会话内保序，不同群聊与私聊并行处理，互不排队。
+   * 单条消息内部出错不冲垮后续消息——记录日志,链继续往下走。
    */
   private enqueueMessage(msg: OneBotGroupMessage, conv: Conv): void {
-    this.msgChain = this.msgChain.then(() => this.handleMessage(msg, conv)).catch((e) => {
-      this.log.error('消息处理异常', { err: String(e) });
+    const key = `${conv.kind}:${conv.id}`;
+    const prev = this.convChains.get(key) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.handleMessage(msg, conv))
+      .catch((e) => {
+        this.log.error('消息处理异常', { err: String(e), conv });
+      });
+    this.convChains.set(key, next);
+    void next.finally(() => {
+      if (this.convChains.get(key) === next) this.convChains.delete(key);
     });
   }
 
@@ -1686,24 +1693,17 @@ export class QQ2World implements World {
       timezone: this.timezone,
       convLabel: this.convLabel(conv),
       knowsMessage: (mid) => this.knownMessages.has(String(mid)),
-      isSelfMessage: (mid) => this.knownMessages.get(String(mid))?.isSelf === true,
+      isSelfMessage: (mid) => {
+        if (selfId <= 0) return false;
+        const known = this.knownMessages.get(String(mid));
+        return !!known && sameConversation(known.conv, conv) && known.senderId === String(selfId);
+      },
       nameOf: (qq) => this.nameByUserId.get(qq),
       renderImage,
       renderJsonCard,
       recordText: inlineVoice ? (transcript ?? '[语音 · 正在转写…]') : undefined,
     });
-    const { text, heading } = rendered;
-    let mentionedSelf = rendered.mentionedSelf;
-
-    // 群消息引用了未入库的旧消息且尚未触发唤醒时，先限时等待 get_msg 判定原作者是不是 bot 自己，
-    // 让本条消息正文（含新问题、发言人）与所有延迟补发事件共享同一个唤醒判定。
-    const replyWaitMs = Math.min(2000, this.cfg.apiTimeoutMs ?? 2000);
-    const earlyReply = replyLookup && !mentionedSelf && conv.kind === 'group'
-      ? await withTimeout(replyLookup, replyWaitMs)
-      : null;
-    if (earlyReply?.ok && earlyReply.isSelf) {
-      mentionedSelf = true;
-    }
+    const { text, heading, mentionedSelf } = rendered;
 
     const when =
       typeof msg.time === 'number' ? new Date(msg.time * 1000) : new Date();
@@ -1739,12 +1739,15 @@ export class QQ2World implements World {
         }
       }
     }
-    // 共享唤醒状态：若慢 get_msg 稍后才确认引用的是 bot 自己，仍在途的附件/补发也能立即继承唤醒。
+    // 共享唤醒状态：若异步 get_msg 确认引用的是 bot 自己，延迟补发事件统一继承唤醒。
     const wakeState = { mentioned: mentionedSelf };
     const currentMentionMeta = (): Record<string, unknown> =>
       wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
     const currentFollowUpOpts = (): PushOptions | undefined =>
       wakeState.mentioned ? { trigger: 'flush' } : undefined;
+    // 记录本条消息首次推送时是否实际被当前模式压下（睡眠/压缩下为 true，私聊/攒批下为 false）：
+    // 只在确实被压下时才由异步引用结果补带原正文，避免私聊和攒批重复投递同一问题。
+    const messageSuppressed = !planDelivery(this.currentMode(), conv, { mention: mentionedSelf }).deliver;
     // 私聊照常合批;群里被@或引用回复她时立即投递
     const trigger = conv.kind === 'group' && wakeState.mentioned ? 'flush' as const : 'debounce' as const;
     const messageRef = {
@@ -1768,7 +1771,22 @@ export class QQ2World implements World {
       },
       { trigger },
     );
-    this.knownMessages.set(String(msg.message_id), { conv, ts: env.ts, isSelf: false });
+    this.knownMessages.set(String(msg.message_id), { conv, ts: env.ts, senderId: String(msg.user_id) });
+
+    // 引用回复指向的消息不在索引里(未被记录):不阻塞当前消息链，异步查询原文与原作者。
+    // 若原消息当前被睡眠/压缩压下，返回 replyGate 让已完成的慢补发暂存到归属确定后再投递。
+    const replyGate: Promise<void> = replyLookup
+      ? this.emitUncapturedReply(replyLookup, {
+          rid: uncapturedReplyId,
+          conv,
+          ofMessageId: msg.message_id,
+          triggeringText: text,
+          triggeringBlobs: blobs,
+          messageSuppressed,
+          wakeState,
+        })
+      : Promise.resolve();
+    const waitFollowUpGate = messageSuppressed && replyLookup ? replyGate : Promise.resolve();
 
     // 图片:回填所属消息号,被动识图(理解闭合后作为qq.vision事件延迟到达)。
     // 已经被上面的去重预判内联进消息本身的图,不用再走这条异步路径。
@@ -1794,6 +1812,7 @@ export class QQ2World implements World {
                   if (orig) eventBlobs.push(gifOriginalAttachment(img.id, orig.buffer, this.vision!.filename(img.id)));
                 }
               }
+              await waitFollowUpGate;
               return host.pushEvent({
                 type: 'qq.vision',
                 ts: nowIso(this.timezone),
@@ -1814,7 +1833,7 @@ export class QQ2World implements World {
       collected.forEach((img, i) => {
         this.images!.attachMessage(img.id, msg.message_id);
         if (imageResults[i]) return;
-        void this.images!.resolve(img.id).then((got) => {
+        void this.images!.resolve(img.id).then(async (got) => {
           const isDup = !!got.record.dupOf;
           const newAndOk = !isDup && !got.record.failedReason;
           const attach = attachAllowed && !isDup ? (got.preview ?? got.bytes) : undefined;
@@ -1828,6 +1847,7 @@ export class QQ2World implements World {
               eventBlobs.push(gifOriginalAttachment(img.id, got.bytes, this.images!.filename(img.id)));
             }
           }
+          await waitFollowUpGate;
           return host.pushEvent({
             type: 'qq.image',
             ts: nowIso(this.timezone),
@@ -1839,24 +1859,12 @@ export class QQ2World implements World {
         }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       });
     }
-    // 引用回复指向的消息不在索引里(未被记录):复用上面已发起的 get_msg 查询，不重复请求
-    if (replyLookup) {
-      this.emitUncapturedReply(replyLookup, earlyReply, {
-        rid: uncapturedReplyId,
-        conv,
-        ofMessageId: msg.message_id,
-        triggeringText: text,
-        triggeringBlobs: blobs,
-        alreadyWoke: mentionedSelf,
-        wakeState,
-      });
-    }
 
     // 转发的聊天记录:异步展开内容,不阻塞当前投递(同一套延迟到达风格)
     const forwardSeg = msg.message.find((s) => s.type === 'forward');
     if (forwardSeg) {
       const resId = String(forwardSeg.data?.id ?? '');
-      if (resId) this.lookupForward(resId, conv, msg.message_id, wakeState);
+      if (resId) this.lookupForward(resId, conv, msg.message_id, wakeState, waitFollowUpGate);
     }
 
     // 文件/语音**没赶上时限**的:先让消息本身出去,内容稍后作为单独事件到达
@@ -1866,20 +1874,22 @@ export class QQ2World implements World {
       if (!files) break;
       void files
         .resolve(id)
-        .then((got) =>
-          host.pushEvent({
+        .then(async (got) => {
+          await waitFollowUpGate;
+          return host.pushEvent({
             type: 'qq.file',
             ts: nowIso(this.timezone),
             source: EVENT_SOURCE,
             text: got.rendered,
             meta: { conv, message_id: msg.message_id, file_id: id, ...currentMentionMeta() },
-          }, currentFollowUpOpts()),
-        )
+          }, currentFollowUpOpts());
+        })
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
     if (voice && transcript === null) {
       void voice
-        .then((got) => {
+        .then(async (got) => {
+          await waitFollowUpGate;
           const result = recordCount > 1 ? `[本条消息含多段语音，转写对应的语音段未知] ${got}` : got;
           return host.pushEvent({
             type: 'qq.transcript',
@@ -1985,52 +1995,49 @@ export class QQ2World implements World {
       | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
       | { ok: false; error: string }
     >,
-    early:
-      | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
-      | { ok: false; error: string }
-      | null,
     ctx: {
       rid: string;
       conv: Conv;
       ofMessageId: number | string;
       triggeringText: string;
       triggeringBlobs: BlobInput[];
-      alreadyWoke: boolean;
+      messageSuppressed: boolean;
       wakeState: { mentioned: boolean };
     },
-  ): void {
+  ): Promise<void> {
     const host = this.host;
-    if (!host) return;
-    const settle = (
-      res:
-        | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
-        | { ok: false; error: string },
-    ): void => {
-      const lateSelfReply = res.ok && res.isSelf && !ctx.alreadyWoke;
-      if (lateSelfReply) {
+    if (!host) return Promise.resolve();
+    return lookup.then(async (res) => {
+      const isSelfReply = res.ok && res.isSelf;
+      if (isSelfReply && ctx.conv.kind === 'group') {
         ctx.wakeState.mentioned = true;
-        // 原消息之前进了压缩账本，改为立即唤醒后从账本移除避免摘要再重复一次
+      }
+      // 仅当原消息此前确实被模式压下（仅落库/进摘要）且现在确认引用了 bot 自己，
+      // 才从摘要移除并在此条立即投递中补带原消息正文与附件；已入队的私聊/攒批不再重复正文。
+      const includeTriggering = ctx.messageSuppressed && isSelfReply && ctx.conv.kind === 'group';
+      if (includeTriggering) {
         if (this.digest.removeMessage(ctx.ofMessageId) && this.digest.empty) {
           this.clearDigestTimer();
         }
       }
-      const wake = ctx.wakeState.mentioned || (res.ok && res.isSelf);
+      const wake = ctx.wakeState.mentioned || (isSelfReply && ctx.conv.kind === 'group');
       const baseText = res.ok
         ? `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${res.name}${res.uid !== undefined ? `(${res.uid})` : ''}: ${res.body}`
         : `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获),原文也没能取到:${res.error}`;
-      // 若原消息在限时内没等到 get_msg 而被压下，晚到确认引用自己时一并带上新消息正文与附件
-      const fullText = lateSelfReply ? `${baseText}\n${ctx.triggeringText}` : baseText;
-      host.pushEvent({
-        type: 'qq.reply.uncaptured',
-        ts: nowIso(this.timezone),
-        source: EVENT_SOURCE,
-        text: fullText,
-        meta: { conv: ctx.conv, message_id: ctx.rid, ...(wake ? { [MENTION_META_KEY]: true } : {}) },
-        ...(lateSelfReply && ctx.triggeringBlobs.length ? { blobs: ctx.triggeringBlobs } : {}),
-      }, wake ? { trigger: 'flush' } : undefined).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-    };
-    if (early) settle(early);
-    else void lookup.then(settle);
+      const fullText = includeTriggering ? `${baseText}\n${ctx.triggeringText}` : baseText;
+      try {
+        await host.pushEvent({
+          type: 'qq.reply.uncaptured',
+          ts: nowIso(this.timezone),
+          source: EVENT_SOURCE,
+          text: fullText,
+          meta: { conv: ctx.conv, message_id: ctx.rid, ...(wake ? { [MENTION_META_KEY]: true } : {}) },
+          ...(includeTriggering && ctx.triggeringBlobs.length ? { blobs: ctx.triggeringBlobs } : {}),
+        }, wake ? { trigger: 'flush' } : undefined);
+      } catch (e) {
+        host.log.warn('事件投递失败', { err: String(e) });
+      }
+    });
   }
 
   /** 解开 NapCat 记录与 OneBot 标准 node 段这两种外壳,拿到装着字段的那一层。 */
@@ -2268,12 +2275,14 @@ export class QQ2World implements World {
     conv: Conv,
     ofMessageId: number | string,
     wakeState: { mentioned: boolean } = { mentioned: false },
+    waitGate: Promise<void> = Promise.resolve(),
   ): void {
     const host = this.host;
     const driver = this.driver;
     if (!host || !driver) return;
     void driver.callApi('get_forward_msg', { message_id: resId }).then(
-      (data) => {
+      async (data) => {
+        await waitGate;
         const mentionMeta = wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
         const pushOpts: PushOptions | undefined = wakeState.mentioned ? { trigger: 'flush' } : undefined;
         const sink: ForwardImageSink = { images: [], skipped: 0 };
@@ -2311,7 +2320,8 @@ export class QQ2World implements World {
           .then(() => this.prefetchForwardImages(sink.images))
           .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       },
-      (err) => {
+      async (err) => {
+        await waitGate;
         const mentionMeta = wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
         const pushOpts: PushOptions | undefined = wakeState.mentioned ? { trigger: 'flush' } : undefined;
         host.pushEvent({
@@ -2433,17 +2443,22 @@ export class QQ2World implements World {
       const mid = e.meta?.message_id;
       const conv = e.meta?.conv as Conv | undefined;
       // 只让原始消息事件（qq.self / qq.message）决定消息作者和时间，
-      // 防止随后的 qq.emoji / qq.recall 等关联通知把 isSelf 覆盖成 false。
+      // 保留实际作者 QQ 号，既防止贴表情覆盖作者，也防止换号后引用旧号误唤醒新号。
       if (
         (e.type === 'qq.self' || e.type === 'qq.message') &&
         mid !== undefined &&
         conv &&
         (conv.kind === 'group' || conv.kind === 'private')
       ) {
+        const rawAuthor = e.meta?.user_id ?? e.senderKey;
+        const senderId =
+          rawAuthor !== undefined && rawAuthor !== null && /^\d+$/.test(String(rawAuthor))
+            ? String(rawAuthor)
+            : undefined;
         this.knownMessages.set(String(mid), {
           conv: { kind: conv.kind, id: Number(conv.id) },
           ts: e.ts,
-          isSelf: e.type === 'qq.self',
+          ...(senderId ? { senderId } : {}),
         });
       }
       const uid = e.meta?.user_id;
@@ -2678,9 +2693,16 @@ export class QQ2World implements World {
           },
           { deliver: false },
         );
-        // 自己发出去的也进索引:可以引用回复自己刚说过的话，也能识别别人引用回复了自己
+        // 自己发出去的也进索引并记录实际发送账号:可引用回复自己，且换号后不会误唤醒新号
         if (messageId !== undefined) {
-          this.knownMessages.set(String(messageId), { conv: target, ts: env.ts, isSelf: true });
+          const selfSenderId = driver.identity?.selfId;
+          this.knownMessages.set(String(messageId), {
+            conv: target,
+            ts: env.ts,
+            ...(typeof selfSenderId === 'number' && Number.isFinite(selfSenderId) && selfSenderId > 0
+              ? { senderId: String(selfSenderId) }
+              : {}),
+          });
         }
       } catch (e) {
         const why = e instanceof Error ? e.message : String(e);

@@ -44,8 +44,11 @@ export class MockNapCat {
   holdSendReplies = false;
   /** 测试身份初始化慢/挂起：暂不回复 get_login_info。 */
   holdLoginInfo = false;
+  /** 测试 get_msg 慢/挂起：暂不回复 get_msg。 */
+  holdGetMsg = false;
   private heldSendReplies: Array<() => void> = [];
   private heldLoginReplies: Array<() => void> = [];
+  private heldGetMsgReplies: Array<() => void> = [];
 
   releaseSendReplies(): void {
     for (const reply of this.heldSendReplies.splice(0)) reply();
@@ -53,6 +56,10 @@ export class MockNapCat {
 
   releaseLoginInfo(): void {
     for (const reply of this.heldLoginReplies.splice(0)) reply();
+  }
+
+  releaseGetMsg(): void {
+    for (const reply of this.heldGetMsgReplies.splice(0)) reply();
   }
 
   private server?: WebSocketServer;
@@ -179,9 +186,13 @@ export class MockNapCat {
         return;
       }
       case 'get_msg': {
-        const data = this.msgById.get(String(params.message_id));
-        if (data === undefined) fail(1404, '消息不存在');
-        else ok(data);
+        const reply = () => {
+          const data = this.msgById.get(String(params.message_id));
+          if (data === undefined) fail(1404, '消息不存在');
+          else ok(data);
+        };
+        if (this.holdGetMsg) this.heldGetMsgReplies.push(reply);
+        else reply();
         return;
       }
       case 'get_forward_msg': {
@@ -294,10 +305,13 @@ export class MockNapCat {
   /** 推送私聊消息。 */
   emitPrivateMessage(args: {
     user_id: number;
-    text: string;
+    text?: string;
+    segments?: Segment[];
     nickname?: string;
   }): number {
     const message_id = ++this.messageIdSeq;
+    const segments: Segment[] =
+      args.segments ?? [{ type: 'text', data: { text: args.text ?? '' } }];
     this.emitRaw({
       post_type: 'message',
       message_type: 'private',
@@ -307,8 +321,8 @@ export class MockNapCat {
       message_id,
       time: Math.floor(Date.now() / 1000),
       sender: { user_id: args.user_id, nickname: args.nickname ?? '' },
-      message: [{ type: 'text', data: { text: args.text } }],
-      raw_message: args.text,
+      message: segments,
+      raw_message: args.text ?? '',
     });
     return message_id;
   }
