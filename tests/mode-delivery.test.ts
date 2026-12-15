@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PNG } from 'pngjs';
 import { LogBlobStore, withBlobLines } from 'cortico/core/blobs.ts';
 import { Core } from 'cortico/core/core.ts';
+import { JsonlEventStore } from 'cortico/core/event-store.ts';
 import { nullLogger } from 'cortico/core/util.ts';
 import type { EventEnvelope, Logger, PushOptions, WorldHost } from 'cortico/core/types.ts';
 import { functionCall, functionResult } from 'cortico/protocol/open-responses/context.ts';
@@ -314,12 +315,186 @@ describe('群消息按模式投递(真回路)', () => {
     }
   });
 
-  it('私聊戳一戳也能收到并立即唤醒', async () => {
-    mock.emitPoke({ user_id: PEER, target_id: SELF, group_id: null });
+  it('私聊戳一戳按 sender_id 区分发起人：过滤自己回声，正常接收对方戳来', async () => {
+    // 1. SnowLuma 形状：bot 自己在私聊里戳自己 -> 回声过滤，不推送、不唤醒
+    mock.emitPoke({ user_id: PEER, sender_id: SELF, target_id: SELF, group_id: null });
+    // 2. bot 自己在私聊里戳对方 -> 回声过滤，不推送
+    mock.emitPoke({ user_id: PEER, sender_id: SELF, target_id: PEER, group_id: null });
+    // 3. 对方正常戳 bot -> 记为对方发起并 flush
+    mock.emitPoke({ user_id: PEER, sender_id: PEER, target_id: SELF, group_id: null });
     await waitUntil(() => host.pushed.some((p) => p.event.type === 'qq.poke'));
-    const poke = host.pushed.find((p) => p.event.type === 'qq.poke');
-    expect(poke?.opts).toEqual({ trigger: 'flush' });
-    expect(poke?.event.meta?.conv).toEqual({ kind: 'private', id: PEER });
+    await new Promise((r) => setTimeout(r, 80));
+    const pokes = host.pushed.filter((p) => p.event.type === 'qq.poke');
+    expect(pokes).toHaveLength(1);
+    expect(pokes[0]?.opts).toEqual({ trigger: 'flush' });
+    expect(pokes[0]?.event.senderKey).toBe(String(PEER));
+    expect(pokes[0]?.event.meta?.conv).toEqual({ kind: 'private', id: PEER });
+    expect(pokes[0]?.event.text).toContain(`${PEER}(${PEER})`);
+    expect(pokes[0]?.event.text).toContain('bot(你)');
+  });
+
+  it.each(['sleep', 'digest'] as const)('%s 下不带 @ 引用未入库的 bot 旧消息：立即投递新问题、发言人与慢附件，且不进摘要', async (mode) => {
+    await reboot(mode, undefined, 0, 0.005);
+    mock.setMockMsg(999, {
+      sender: { user_id: SELF, nickname: 'bot' },
+      message: [{ type: 'text', data: { text: '明天见' } }],
+    });
+    mock.emitGroupMessage({
+      user_id: 111,
+      nickname: '张三',
+      segments: [
+        { type: 'reply', data: { id: '999' } },
+        { type: 'text', data: { text: '明天几点出发？' } },
+        { type: 'image', data: { url: imageServer.url('a.png') } },
+      ],
+    });
+    await waitUntil(() =>
+      host.pushed.some((p) => p.event.type === 'qq.message') &&
+      host.pushed.some((p) => p.event.type === 'qq.reply.uncaptured') &&
+      host.pushed.some((p) => p.event.type === 'qq.image'),
+    );
+    const msgEv = host.pushed.find((p) => p.event.type === 'qq.message');
+    const replyEv = host.pushed.find((p) => p.event.type === 'qq.reply.uncaptured');
+    const imgEv = host.pushed.find((p) => p.event.type === 'qq.image');
+    expect(msgEv?.opts).toEqual({ trigger: 'flush' });
+    expect(msgEv?.event.text).toContain('张三(111)');
+    expect(msgEv?.event.text).toContain('明天几点出发？');
+    expect(replyEv?.opts).toEqual({ trigger: 'flush' });
+    expect(replyEv?.event.text).toContain('明天见');
+    expect(imgEv?.opts).toEqual({ trigger: 'flush' });
+
+    // digest 模式下窗口到点也不应重复发一份摘要
+    if (mode === 'digest') {
+      await new Promise((r) => setTimeout(r, 450));
+      expect(digests()).toHaveLength(0);
+    }
+  });
+
+  it('bot 消息被贴表情后重启 World，不带 @ 引用它仍能正常唤醒', async () => {
+    const storeDir = mkdtempSync(join(tmpdir(), 'qq2-store-'));
+    try {
+      const store = new JsonlEventStore({ dataDir: storeDir, run: 'test-run', timezone: 'Asia/Shanghai' });
+      const makeStoreHost = () => {
+        const pushed: Recorded[] = [];
+        const h = {
+          pushEvent: async (event: Parameters<WorldHost['pushEvent']>[0], opts?: PushOptions) => {
+            const { blobs: _blobs, ...rest } = event;
+            const env = store.append({
+              ...rest,
+              origin: event.origin ?? 'external',
+              contextDelivery: opts?.deliver === false ? 'archive-only' : 'deliver',
+            });
+            pushed.push({ event: env, opts });
+            return env;
+          },
+          store,
+          drainPendingEvents: async () => [],
+          modelFacts: { model: () => 'test', accepts: () => false, contextWindow: () => undefined },
+          blob: () => null,
+          reportUsage: () => {},
+          log: nullLogger(),
+        } as unknown as WorldHost;
+        return { pushed, host: h };
+      };
+
+      const firstHost = makeStoreHost();
+      const firstWorld = new QQ2World({
+        wsUrl: `ws://127.0.0.1:${mock.port}`,
+        groups: [GROUP],
+        privates: [PEER],
+        token: '',
+        mode: 'sleep',
+      });
+      await firstWorld.start(firstHost.host);
+      await firstWorld.waitReady();
+      const draftTool = firstWorld.tools().find((t) => t.name === 'qq2_draft')!;
+      const confirmTool = firstWorld.tools().find((t) => t.name === 'qq2_confirm')!;
+      await draftTool.handler({ to: `group:${GROUP}`, text: '早安' }, {} as never);
+      await confirmTool.handler({ decision: 'send' }, {} as never);
+      const selfMid = mock.outbox.at(-1)!.message_id!;
+      // 同一条消息随后被贴表情
+      mock.emitEmojiLike({ message_id: selfMid, user_id: 111, emoji_id: '128077' });
+      await waitUntil(() => firstHost.pushed.some((p) => p.event.type === 'qq.emoji'));
+      await firstWorld.stop();
+
+      // 重启重建 World（从同一个 JsonlEventStore 恢复 knownMessages）
+      const secondHost = makeStoreHost();
+      const secondWorld = new QQ2World({
+        wsUrl: `ws://127.0.0.1:${mock.port}`,
+        groups: [GROUP],
+        privates: [PEER],
+        token: '',
+        mode: 'sleep',
+      });
+      await secondWorld.start(secondHost.host);
+      await secondWorld.waitReady();
+      mock.emitGroupMessage({
+        user_id: 222,
+        segments: [
+          { type: 'reply', data: { id: String(selfMid) } },
+          { type: 'text', data: { text: '重启后回你' } },
+        ],
+      });
+      await waitUntil(() => secondHost.pushed.some((p) => p.event.type === 'qq.message'));
+      const hit = secondHost.pushed.find((p) => p.event.type === 'qq.message');
+      expect(hit?.opts).toEqual({ trigger: 'flush' });
+      expect(hit?.event.text).toContain('重启后回你');
+      await secondWorld.stop();
+    } finally {
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('换号重连且 get_login_info 尚未返回时，按新事件的 self_id 识别 @ 并过滤新号回声', async () => {
+    const switchMock = new MockNapCat({ port: 0, groupId: GROUP, selfId: 5000, selfNickname: 'oldbot' });
+    const port = await switchMock.start();
+    const switchHost = new RecordingHost();
+    const switchWorld = new QQ2World({
+      wsUrl: `ws://127.0.0.1:${port}`,
+      groups: [GROUP],
+      privates: [PEER],
+      token: '',
+      mode: 'sleep',
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    try {
+      await switchWorld.start(switchHost.host);
+      await switchWorld.waitReady();
+
+      // 切到新账号 6000，暂缓 get_login_info，然后踢断旧连接触发重连
+      (switchMock.opts as { selfId: number }).selfId = 6000;
+      switchMock.holdLoginInfo = true;
+      switchMock.dropClients();
+      await waitUntil(() => switchMock.connected);
+
+      // 6000 自己发出的 @5000 回声：必须按 self_id=6000 过滤，绝不误触发 flush
+      switchMock.emitGroupMessage({
+        user_id: 6000,
+        segments: [
+          { type: 'at', data: { qq: '5000' } },
+          { type: 'text', data: { text: '这是新号自己的回声' } },
+        ],
+      });
+      // 群友 @6000：在睡眠下必须按 self_id=6000 命中并 flush
+      switchMock.emitGroupMessage({
+        user_id: 111,
+        segments: [
+          { type: 'at', data: { qq: '6000' } },
+          { type: 'text', data: { text: '找新号说话' } },
+        ],
+      });
+      await waitUntil(() => switchHost.messageCount() === 1);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(switchHost.messageCount()).toBe(1);
+      expect(switchHost.lastMessageOpts()).toEqual({ trigger: 'flush' });
+      expect(switchHost.pushed[0]?.event.text).toContain('找新号说话');
+      expect(switchHost.pushed[0]?.event.text).toContain('(你)');
+    } finally {
+      switchMock.releaseLoginInfo();
+      await switchWorld.stop();
+      await switchMock.close();
+    }
   });
 
   it('身份初始化未完成前收到 @ 仍能借 OneBot self_id 识别并立即唤醒，且丢弃自己回声', async () => {

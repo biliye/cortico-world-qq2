@@ -90,8 +90,10 @@ export class OneBotDriver {
   private eventCbs: Array<(ev: OneBotEvent) => void> = [];
   private readyCbs: Array<() => void> = [];
 
-  /** 连接并初始化身份后可用;断线期间保留上次值 */
+  /** 连接并初始化身份后可用;断线期间保留上次值供提示词缓存沿用 */
   identity?: DriverIdentity;
+  /** 当前这条连接是否已完成登录号查询；断线或新连上未查完时为 false */
+  identityFresh = false;
   connected = false;
 
   constructor(opts: OneBotDriverOptions) {
@@ -168,6 +170,7 @@ export class OneBotDriver {
     const ws = this.ws;
     this.ws = undefined;
     this.connected = false;
+    this.identityFresh = false;
     if (ws) {
       ws.terminate();
     }
@@ -253,6 +256,7 @@ export class OneBotDriver {
         return;
       }
       this.connected = true;
+      this.identityFresh = false;
       this.backoffMs = this.opts.reconnectBaseMs ?? 1000;
       this.lastActivityMs = Date.now();
       this.startHeartbeat(ws);
@@ -300,6 +304,7 @@ export class OneBotDriver {
         this.clearIdentityRetry();
         this.ws = undefined;
         this.connected = false;
+        this.identityFresh = false;
         this.rejectAllPending(new Error('WS连接已断开'));
         if (wasConnected) this.log.info('WS已断开');
       }
@@ -398,11 +403,14 @@ export class OneBotDriver {
       throw new Error(`get_login_info 返回无效账号: ${String(login?.user_id)}`);
     }
     // 拿到自身 QQ 号立刻写入 identity，不等后续逐群查询完成，避免启动窗口里 selfId 为空导致漏判 @
+    // 若重连后换了账号，清空旧账号的群名片映射
+    const sameAccount = this.identity?.selfId === selfId;
     this.identity = {
       selfId,
       nickname,
-      groups: new Map(this.identity?.groups ?? []),
+      groups: sameAccount ? new Map(this.identity!.groups) : new Map(),
     };
+    this.identityFresh = true;
 
     const groups = new Map<number, { groupName: string; card: string }>();
     for (const gid of this.groups) {

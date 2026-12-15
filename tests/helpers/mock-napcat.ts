@@ -373,9 +373,16 @@ export class MockNapCat {
     });
   }
 
+  /** 强制踢掉当前所有已连上的客户端（模拟断线重连用）。 */
+  dropClients(): void {
+    for (const ws of this.clients) ws.terminate();
+    this.clients.clear();
+  }
+
   /** 推群或私聊戳一戳通知(notify/poke)；传 group_id=null 为私聊戳一戳 */
   emitPoke(args: {
     user_id: number;
+    sender_id?: number;
     target_id: number;
     group_id?: number | null;
     rawInfo?: Array<Record<string, unknown>>;
@@ -388,6 +395,7 @@ export class MockNapCat {
       self_id: this.opts.selfId,
       ...(groupId !== undefined ? { group_id: groupId } : {}),
       user_id: args.user_id,
+      ...(args.sender_id !== undefined ? { sender_id: args.sender_id } : {}),
       target_id: args.target_id,
       raw_info: args.rawInfo,
       time: Math.floor(Date.now() / 1000),

@@ -1418,15 +1418,17 @@ export class QQ2World implements World {
     return makeImagePolicy(!!this.vision || (this.host?.modelFacts.accepts('image/png') ?? false));
   }
 
-  /** 优先取已就绪的驱动身份 QQ 号，否则回落到 OneBot 事件自带的 self_id。 */
+  /** 判定当前事件所属账号：优先使用事件自带的 self_id，缺失时再回落到当前已刷新好的连接身份。 */
   private resolveSelfId(ev?: { self_id?: unknown } | Record<string, unknown>): number {
-    const fromDriver = this.driver?.identity?.selfId;
-    if (typeof fromDriver === 'number' && Number.isFinite(fromDriver) && fromDriver > 0) {
-      return fromDriver;
-    }
     const raw = ev && 'self_id' in ev ? ev.self_id : undefined;
     const fromEvent = Number(raw);
     if (Number.isFinite(fromEvent) && fromEvent > 0) return fromEvent;
+    if (this.driver?.identityFresh) {
+      const fromDriver = this.driver.identity?.selfId;
+      if (typeof fromDriver === 'number' && Number.isFinite(fromDriver) && fromDriver > 0) {
+        return fromDriver;
+      }
+    }
     return -1;
   }
 
@@ -1654,14 +1656,22 @@ export class QQ2World implements World {
       };
     }
 
+    const activeIdn = idn && idn.selfId === selfId ? idn : undefined;
     const selfName =
       conv.kind === 'group'
-        ? idn?.groups.get(conv.id)?.card || idn?.nickname || '你'
-        : idn?.nickname || '你';
+        ? activeIdn?.groups.get(conv.id)?.card || activeIdn?.nickname || '你'
+        : activeIdn?.nickname || '你';
+
+    const replySeg = (msg.message ?? []).find((s) => s.type === 'reply');
+    const uncapturedReplyId = replySeg ? String(replySeg.data?.id ?? '').trim() : '';
+    const needReplyLookup = !!uncapturedReplyId && !this.knownMessages.has(uncapturedReplyId);
+    const driver = this.driver;
+    const replyLookup = needReplyLookup && driver
+      ? this.fetchUncapturedReply(driver, uncapturedReplyId, selfId)
+      : undefined;
 
     const inbound = await this.prepareInboundFiles(msg, conv);
     const asr = this.cfg.asr ?? ASR_DEFAULTS;
-    const driver = this.driver;
     const recordCount = msg.message?.filter((seg) => seg.type === 'record').length ?? 0;
     const voice = asr.enabled && driver && recordCount > 0
       ? transcribeVoice(driver, msg.message_id, asr.timeoutMs)
@@ -1670,7 +1680,7 @@ export class QQ2World implements World {
     const inlineVoice = voice && recordCount === 1;
     const transcript = inlineVoice ? await withTimeout(voice, (this.cfg.files ?? FILES_DEFAULTS).waitMs) : null;
 
-    const { text, heading, mentionedSelf } = renderIncoming(inbound.patched, {
+    const rendered = renderIncoming(inbound.patched, {
       selfId,
       selfName,
       timezone: this.timezone,
@@ -1682,6 +1692,18 @@ export class QQ2World implements World {
       renderJsonCard,
       recordText: inlineVoice ? (transcript ?? '[语音 · 正在转写…]') : undefined,
     });
+    const { text, heading } = rendered;
+    let mentionedSelf = rendered.mentionedSelf;
+
+    // 群消息引用了未入库的旧消息且尚未触发唤醒时，先限时等待 get_msg 判定原作者是不是 bot 自己，
+    // 让本条消息正文（含新问题、发言人）与所有延迟补发事件共享同一个唤醒判定。
+    const replyWaitMs = Math.min(2000, this.cfg.apiTimeoutMs ?? 2000);
+    const earlyReply = replyLookup && !mentionedSelf && conv.kind === 'group'
+      ? await withTimeout(replyLookup, replyWaitMs)
+      : null;
+    if (earlyReply?.ok && earlyReply.isSelf) {
+      mentionedSelf = true;
+    }
 
     const when =
       typeof msg.time === 'number' ? new Date(msg.time * 1000) : new Date();
@@ -1717,15 +1739,18 @@ export class QQ2World implements World {
         }
       }
     }
+    // 共享唤醒状态：若慢 get_msg 稍后才确认引用的是 bot 自己，仍在途的附件/补发也能立即继承唤醒。
+    const wakeState = { mentioned: mentionedSelf };
+    const currentMentionMeta = (): Record<string, unknown> =>
+      wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
+    const currentFollowUpOpts = (): PushOptions | undefined =>
+      wakeState.mentioned ? { trigger: 'flush' } : undefined;
     // 私聊照常合批;群里被@或引用回复她时立即投递
-    const trigger = conv.kind === 'group' && mentionedSelf ? 'flush' as const : 'debounce' as const;
-    // 所有与本条消息关联的延迟补发事件都沿用直接唤醒标记，避免压缩/睡眠模式把补发内容吞掉。
-    const mentionMeta = mentionedSelf ? { [MENTION_META_KEY]: true } : {};
-    const followUpOpts: PushOptions | undefined = mentionedSelf ? { trigger: 'flush' } : undefined;
+    const trigger = conv.kind === 'group' && wakeState.mentioned ? 'flush' as const : 'debounce' as const;
     const messageRef = {
       conv,
       message_id: msg.message_id,
-      ...mentionMeta,
+      ...currentMentionMeta(),
     };
     const env = await host.pushEvent(
       {
@@ -1774,9 +1799,9 @@ export class QQ2World implements World {
                 ts: nowIso(this.timezone),
                 source: EVENT_SOURCE,
                 text: got?.preview ? withNote(text, GIF_PREVIEW_NOTE) : text,
-                meta: { ...visionMeta, conv, ...mentionMeta },
+                meta: { ...visionMeta, conv, ...currentMentionMeta() },
                 ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
-              }, followUpOpts);
+              }, currentFollowUpOpts());
             }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
           });
         }
@@ -1808,26 +1833,30 @@ export class QQ2World implements World {
             ts: nowIso(this.timezone),
             source: EVENT_SOURCE,
             text,
-            meta: { conv, message_id: msg.message_id, image_id: img.id, ...mentionMeta },
+            meta: { conv, message_id: msg.message_id, image_id: img.id, ...currentMentionMeta() },
             ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
-          }, followUpOpts);
+          }, currentFollowUpOpts());
         }).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       });
     }
-    // 引用回复指向的消息不在索引里(未被记录):异步取原文,不阻塞当前投递
-    const replySeg = msg.message.find((s) => s.type === 'reply');
-    if (replySeg) {
-      const rid = String(replySeg.data?.id ?? '').trim();
-      if (rid && !this.knownMessages.has(rid)) {
-        this.lookupUncapturedReply(rid, conv, msg.message_id, mentionedSelf, selfId);
-      }
+    // 引用回复指向的消息不在索引里(未被记录):复用上面已发起的 get_msg 查询，不重复请求
+    if (replyLookup) {
+      this.emitUncapturedReply(replyLookup, earlyReply, {
+        rid: uncapturedReplyId,
+        conv,
+        ofMessageId: msg.message_id,
+        triggeringText: text,
+        triggeringBlobs: blobs,
+        alreadyWoke: mentionedSelf,
+        wakeState,
+      });
     }
 
     // 转发的聊天记录:异步展开内容,不阻塞当前投递(同一套延迟到达风格)
     const forwardSeg = msg.message.find((s) => s.type === 'forward');
     if (forwardSeg) {
       const resId = String(forwardSeg.data?.id ?? '');
-      if (resId) this.lookupForward(resId, conv, msg.message_id, mentionedSelf);
+      if (resId) this.lookupForward(resId, conv, msg.message_id, wakeState);
     }
 
     // 文件/语音**没赶上时限**的:先让消息本身出去,内容稍后作为单独事件到达
@@ -1843,8 +1872,8 @@ export class QQ2World implements World {
             ts: nowIso(this.timezone),
             source: EVENT_SOURCE,
             text: got.rendered,
-            meta: { conv, message_id: msg.message_id, file_id: id, ...mentionMeta },
-          }, followUpOpts),
+            meta: { conv, message_id: msg.message_id, file_id: id, ...currentMentionMeta() },
+          }, currentFollowUpOpts()),
         )
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
@@ -1857,8 +1886,8 @@ export class QQ2World implements World {
             ts: nowIso(this.timezone),
             source: EVENT_SOURCE,
             text: `${heading} ${result}`,
-            meta: messageRef,
-          }, followUpOpts);
+            meta: { conv, message_id: msg.message_id, ...currentMentionMeta() },
+          }, currentFollowUpOpts());
         })
         .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
     }
@@ -1926,48 +1955,82 @@ export class QQ2World implements World {
    * 系统事件说明情况;不在当前消息处理里同步等待,避免打乱事件的到达顺序
    * (与被动识图的延迟到达是同一套非阻塞风格)。
    */
-  private lookupUncapturedReply(
+  private async fetchUncapturedReply(
+    driver: OneBotDriver,
     rid: string,
-    conv: Conv,
-    ofMessageId: number | string,
-    mentionedSelf = false,
-    selfId = -1,
+    selfId: number,
+  ): Promise<
+    | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
+    | { ok: false; error: string }
+  > {
+    const midNum = Number(rid);
+    try {
+      const data = await driver.callApi('get_msg', { message_id: Number.isFinite(midNum) ? midNum : rid });
+      const d = data as {
+        sender?: { nickname?: string; card?: string; user_id?: number };
+        message?: Segment[] | string;
+      };
+      const uid = d?.sender?.user_id;
+      const isSelf = selfId > 0 && uid !== undefined && Number(uid) === selfId;
+      const name = d?.sender?.card || d?.sender?.nickname || (uid !== undefined ? String(uid) : rid);
+      const body = typeof d?.message === 'string' ? d.message : renderSegmentsPlain(d?.message ?? []);
+      return { ok: true, uid, name, body, isSelf };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private emitUncapturedReply(
+    lookup: Promise<
+      | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
+      | { ok: false; error: string }
+    >,
+    early:
+      | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
+      | { ok: false; error: string }
+      | null,
+    ctx: {
+      rid: string;
+      conv: Conv;
+      ofMessageId: number | string;
+      triggeringText: string;
+      triggeringBlobs: BlobInput[];
+      alreadyWoke: boolean;
+      wakeState: { mentioned: boolean };
+    },
   ): void {
     const host = this.host;
-    const driver = this.driver;
-    if (!host || !driver) return;
-    const midNum = Number(rid);
-    void driver
-      .callApi('get_msg', { message_id: Number.isFinite(midNum) ? midNum : rid })
-      .then(
-        (data) => {
-          const d = data as {
-            sender?: { nickname?: string; card?: string; user_id?: number };
-            message?: Segment[] | string;
-          };
-          const uid = d?.sender?.user_id;
-          const isSelfReply = selfId > 0 && uid !== undefined && Number(uid) === selfId;
-          const wake = mentionedSelf || isSelfReply;
-          const name = d?.sender?.card || d?.sender?.nickname || (uid !== undefined ? String(uid) : rid);
-          const body = typeof d?.message === 'string' ? d.message : renderSegmentsPlain(d?.message ?? []);
-          host.pushEvent({
-            type: 'qq.reply.uncaptured',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
-            text: `[系统] #${ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${name}${uid !== undefined ? `(${uid})` : ''}: ${body}`,
-            meta: { conv, message_id: rid, ...(wake ? { [MENTION_META_KEY]: true } : {}) },
-          }, wake ? { trigger: 'flush' } : undefined).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-        },
-        (err) => {
-          host.pushEvent({
-            type: 'qq.reply.uncaptured',
-            ts: nowIso(this.timezone),
-            source: EVENT_SOURCE,
-            text: `[系统] #${ofMessageId} 引用的消息不在你的记录里(未被捕获),原文也没能取到:${err instanceof Error ? err.message : String(err)}`,
-            meta: { conv, message_id: rid, ...(mentionedSelf ? { [MENTION_META_KEY]: true } : {}) },
-          }, mentionedSelf ? { trigger: 'flush' } : undefined).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
-        },
-      );
+    if (!host) return;
+    const settle = (
+      res:
+        | { ok: true; uid?: number; name: string; body: string; isSelf: boolean }
+        | { ok: false; error: string },
+    ): void => {
+      const lateSelfReply = res.ok && res.isSelf && !ctx.alreadyWoke;
+      if (lateSelfReply) {
+        ctx.wakeState.mentioned = true;
+        // 原消息之前进了压缩账本，改为立即唤醒后从账本移除避免摘要再重复一次
+        if (this.digest.removeMessage(ctx.ofMessageId) && this.digest.empty) {
+          this.clearDigestTimer();
+        }
+      }
+      const wake = ctx.wakeState.mentioned || (res.ok && res.isSelf);
+      const baseText = res.ok
+        ? `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${res.name}${res.uid !== undefined ? `(${res.uid})` : ''}: ${res.body}`
+        : `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获),原文也没能取到:${res.error}`;
+      // 若原消息在限时内没等到 get_msg 而被压下，晚到确认引用自己时一并带上新消息正文与附件
+      const fullText = lateSelfReply ? `${baseText}\n${ctx.triggeringText}` : baseText;
+      host.pushEvent({
+        type: 'qq.reply.uncaptured',
+        ts: nowIso(this.timezone),
+        source: EVENT_SOURCE,
+        text: fullText,
+        meta: { conv: ctx.conv, message_id: ctx.rid, ...(wake ? { [MENTION_META_KEY]: true } : {}) },
+        ...(lateSelfReply && ctx.triggeringBlobs.length ? { blobs: ctx.triggeringBlobs } : {}),
+      }, wake ? { trigger: 'flush' } : undefined).catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
+    };
+    if (early) settle(early);
+    else void lookup.then(settle);
   }
 
   /** 解开 NapCat 记录与 OneBot 标准 node 段这两种外壳,拿到装着字段的那一层。 */
@@ -2200,14 +2263,19 @@ export class QQ2World implements World {
    * 转发(合并转发)消息:异步用扩展动作 get_forward_msg 取具体内容,取到与否都
    * 追加一条系统事件;不阻塞当前消息投递(同上,非阻塞延迟到达风格)。
    */
-  private lookupForward(resId: string, conv: Conv, ofMessageId: number | string, mentionedSelf = false): void {
+  private lookupForward(
+    resId: string,
+    conv: Conv,
+    ofMessageId: number | string,
+    wakeState: { mentioned: boolean } = { mentioned: false },
+  ): void {
     const host = this.host;
     const driver = this.driver;
     if (!host || !driver) return;
-    const mentionMeta = mentionedSelf ? { [MENTION_META_KEY]: true } : {};
-    const pushOpts: PushOptions | undefined = mentionedSelf ? { trigger: 'flush' } : undefined;
     void driver.callApi('get_forward_msg', { message_id: resId }).then(
       (data) => {
+        const mentionMeta = wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
+        const pushOpts: PushOptions | undefined = wakeState.mentioned ? { trigger: 'flush' } : undefined;
         const sink: ForwardImageSink = { images: [], skipped: 0 };
         const nodes = this.forwardMessages(data).flatMap((m) => this.expandForwardNodes(m, 0, sink));
         const collapsed = this.forwardIdentityCollapsed(nodes);
@@ -2244,6 +2312,8 @@ export class QQ2World implements World {
           .catch((e) => host.log.warn('事件投递失败', { err: String(e) }));
       },
       (err) => {
+        const mentionMeta = wakeState.mentioned ? { [MENTION_META_KEY]: true } : {};
+        const pushOpts: PushOptions | undefined = wakeState.mentioned ? { trigger: 'flush' } : undefined;
         host.pushEvent({
           type: 'qq.forward',
           ts: nowIso(this.timezone),
@@ -2325,13 +2395,18 @@ export class QQ2World implements World {
     const host = this.host!;
     const idn = this.driver?.identity;
     const selfId = this.resolveSelfId(ev);
-    const userId = String(ev.user_id ?? '');
-    const targetId = String(ev.target_id ?? '');
-    const pokedSelf = selfId > 0 && Number(targetId) === selfId && Number(userId) !== selfId;
-    const name = this.nameByUserId.get(userId) ?? userId;
+    // 私聊戳一戳里部分协议端（如 SnowLuma）把会话对端放 user_id、把实际发起人放 sender_id
+    const actorRaw = ev.sender_id ?? ev.user_id;
+    const actorId = String(actorRaw ?? '').trim();
+    const targetId = String(ev.target_id ?? '').trim();
+    // 过滤 bot 自己发起的戳一戳回声，不误记成对方发起，更不误唤醒
+    if (selfId > 0 && Number(actorId) === selfId) return;
+    const pokedSelf = selfId > 0 && Number(targetId) === selfId;
+    const name = this.nameByUserId.get(actorId) ?? actorId;
+    const selfLabel = idn && idn.selfId === selfId && idn.nickname ? `${idn.nickname}(你)` : '你';
     const targetLabel =
       selfId > 0 && Number(targetId) === selfId
-        ? `${idn?.nickname ?? '你'}(你)`
+        ? selfLabel
         : `${this.nameByUserId.get(targetId) ?? targetId}(${targetId})`;
     const action = this.extractPokeAction(ev.raw_info);
     const t = shortTime(this.timezone);
@@ -2339,10 +2414,10 @@ export class QQ2World implements World {
       type: 'qq.poke',
       ts: nowIso(this.timezone),
       source: EVENT_SOURCE,
-      text: `[${this.convLabel(conv)} ${t}] ${name}(${userId}) ${action} ${targetLabel}`,
-      senderKey: userId,
+      text: `[${this.convLabel(conv)} ${t}] ${name}(${actorId}) ${action} ${targetLabel}`,
+      senderKey: actorId,
       meta: {
-        user_id: ev.user_id,
+        user_id: actorRaw,
         target_id: ev.target_id,
         conv,
         ...(pokedSelf ? { [MENTION_META_KEY]: true } : {}),
@@ -2357,7 +2432,14 @@ export class QQ2World implements World {
     for (const e of events) {
       const mid = e.meta?.message_id;
       const conv = e.meta?.conv as Conv | undefined;
-      if (mid !== undefined && conv && (conv.kind === 'group' || conv.kind === 'private')) {
+      // 只让原始消息事件（qq.self / qq.message）决定消息作者和时间，
+      // 防止随后的 qq.emoji / qq.recall 等关联通知把 isSelf 覆盖成 false。
+      if (
+        (e.type === 'qq.self' || e.type === 'qq.message') &&
+        mid !== undefined &&
+        conv &&
+        (conv.kind === 'group' || conv.kind === 'private')
+      ) {
         this.knownMessages.set(String(mid), {
           conv: { kind: conv.kind, id: Number(conv.id) },
           ts: e.ts,

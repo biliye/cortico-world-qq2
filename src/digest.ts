@@ -35,6 +35,8 @@ export const DIGEST_RENDER_DEFAULTS = {
 /** 一条被压成行的账本记录。 */
 export interface DigestEntry {
   conv: Conv;
+  /** 关联的平台消息号（如存在），用于晚到的引用判定将其移出摘要避免重复投递。 */
+  messageId?: string;
   /** 事件时间(ISO 字符串,渲染时交给调用方的 timeOf) */
   ts: string;
   /** 发言人(只有 qq.message 有) */
@@ -119,6 +121,15 @@ export class DigestLedger {
     this.fromMs = 0;
     this.droppedOldest = 0;
   }
+
+  /** 移除指定消息号对应的记录（例如晚到确认该条引用了 bot 自己，改为立即投递后避免摘要重复）。 */
+  removeMessage(messageId: number | string): boolean {
+    const key = String(messageId);
+    const before = this.entries.length;
+    this.entries = this.entries.filter((entry) => entry.messageId !== key);
+    if (this.entries.length === 0) this.fromMs = 0;
+    return this.entries.length !== before;
+  }
 }
 
 /** 非消息事件的短标签;没列到的用类型名兜底。 */
@@ -140,12 +151,14 @@ function entryOf(event: DigestEventInput, conv: Conv): DigestEntry | null {
   const text = typeof event.text === 'string' ? event.text : '';
   const ts = typeof event.ts === 'string' ? event.ts : new Date().toISOString();
   const sender = typeof event.meta?.sender_name === 'string' ? event.meta.sender_name : '';
+  const rawMid = event.meta?.message_id;
+  const messageId = rawMid !== undefined && rawMid !== null ? String(rawMid) : undefined;
   if (event.type === 'qq.message') {
     if (!text) return null;
-    return { conv, ts, sender, body: messageBody(text), tag: '' };
+    return { conv, ...(messageId ? { messageId } : {}), ts, sender, body: messageBody(text), tag: '' };
   }
   const tag = TYPE_TAG[event.type] ?? `[${event.type.replace(/^qq\./, '')}]`;
-  return { conv, ts, sender: '', body: stripConvPrefix(text), tag };
+  return { conv, ...(messageId ? { messageId } : {}), ts, sender: '', body: stripConvPrefix(text), tag };
 }
 
 /**
