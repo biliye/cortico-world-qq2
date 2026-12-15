@@ -53,7 +53,7 @@ export interface ConnectionSnapshot {
 
 export interface ConsoleContext {
   envPromptFile: string;
-  voiceCfg?: QQVoiceConfig;
+  getVoiceCfg: () => QQVoiceConfig | undefined;
   gate?: QQGatePanelDeps;
   voiceCredential?: { configured(): boolean; save(key: string): void };
   vision?: VisionService;
@@ -73,6 +73,7 @@ export interface ConsoleContext {
 export function buildWebUiDecl(ctx: ConsoleContext): WorldWebUiDecl {
   const conn = ctx.getConnection();
   const curMode = ctx.currentMode();
+  const voiceCfg = ctx.getVoiceCfg();
   return {
     // 两条链路各一颗:协议端连着没有、监听名单空不空。
     //
@@ -118,12 +119,12 @@ export function buildWebUiDecl(ctx: ConsoleContext): WorldWebUiDecl {
         // 语音条:私聊一直可用,群聊那道闸在他手上——徽标把这两句一起说清。
         label: '语音',
         value:
-          ctx.voiceCfg?.enabled === false
+          voiceCfg?.enabled === false
             ? '关'
-            : ctx.voiceCfg?.groupEnabled === true
+            : voiceCfg?.groupEnabled === true
               ? '私聊·群聊'
               : '仅私聊',
-        ...(ctx.voiceCfg?.enabled === false || ctx.voiceCfg?.groupEnabled !== true
+        ...(voiceCfg?.enabled === false || voiceCfg?.groupEnabled !== true
           ? { tone: 'off' as const }
           : {}),
       },

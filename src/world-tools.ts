@@ -47,7 +47,7 @@ import {
 
 export interface WorldToolsContext {
   timezone: string;
-  voiceCfg?: QQVoiceConfig;
+  getVoiceCfg: () => QQVoiceConfig | undefined;
   vision?: VisionService;
   images?: ImageLibrary;
   files?: FileLibrary;
@@ -311,7 +311,7 @@ function sayTool(ctx: WorldToolsContext): ToolDef {
       const driver = ctx.driver();
       if (!host || !driver) return '[tool failed] QQ module not started';
 
-      const cfg = ctx.voiceCfg;
+      const cfg = ctx.getVoiceCfg();
       if (cfg?.enabled === false) {
         return '[voice off] 语音开关关着(worlds.qq2.voice.enabled),他说了才算。先用 qq2_draft 发文字。';
       }

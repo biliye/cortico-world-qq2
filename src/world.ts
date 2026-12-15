@@ -688,7 +688,7 @@ export class QQ2World implements World {
   private consoleContext(): ConsoleContext {
     return {
       envPromptFile: ENV_PROMPT_FILE,
-      voiceCfg: this.cfg.voice,
+      getVoiceCfg: () => this.cfg.voice,
       gate: this.gate,
       voiceCredential: this.voiceCredential,
       vision: this.vision,
@@ -1706,7 +1706,7 @@ export class QQ2World implements World {
   tools(): ToolDef[] {
     return buildWorldTools({
       timezone: this.timezone,
-      voiceCfg: this.cfg.voice,
+      getVoiceCfg: () => this.cfg.voice,
       vision: this.vision,
       images: this.images,
       files: this.files,
