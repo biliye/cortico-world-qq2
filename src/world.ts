@@ -425,6 +425,27 @@ export const QQ2_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
 type PushedEvent = Parameters<WorldHost['pushEvent']>[0];
 type PushFollowUp = (event: Pick<PushedEvent, 'type' | 'text' | 'meta' | 'blobs'>) => ReturnType<WorldHost['pushEvent']>;
 
+interface WakeState {
+  mentioned: boolean;
+  archiveOnly: boolean;
+  digestWindow?: { discarded: boolean };
+}
+
+/** 断线期间保留的身份快照仅供提示词使用，发送回录只认本次连接。 */
+function confirmedSender(driver: OneBotDriver) {
+  const selfId = driver.confirmedSelfId;
+  const nickname = driver.identityFresh && driver.identity?.selfId === selfId
+    ? driver.identity?.nickname : undefined;
+  return {
+    selfId,
+    senderKey: selfId === undefined ? 'self' : String(selfId),
+    meta: {
+      ...(selfId !== undefined ? { user_id: selfId } : {}),
+      ...(nickname !== undefined ? { sender_name: nickname } : {}),
+    },
+  };
+}
+
 /**
  * 包装器在「压缩挡」里要回调 World 的那一下:把这条并进窗口账本。
  * 为什么放在包装层的钩子里而不是各推送点:账本要的正是「过了一遍投递策略、确实
@@ -461,8 +482,7 @@ export function modeAwareHost(real: WorldHost, modeOf: () => QQMode, hooks: Mode
             if (plan.accumulate && conv) hooks.onAccumulate?.(event, conv);
             return target.pushEvent(event, { deliver: false });
           }
-          // 专注要把调用方给的 debounce 也换成 flush,所以这里是「plan 覆盖 trigger」而不是
-          // 「options 优先」;`PushOptions` 只有 deliver 与 trigger 两项,换掉 trigger 不丢别的。
+          // 群里点名时，即使调用方请求 debounce，也要按投递策略立即唤醒。
           if (plan.trigger) return target.pushEvent(event, { trigger: plan.trigger });
           return target.pushEvent(event, options);
         };
@@ -606,6 +626,9 @@ export class QQ2World implements World {
 
   /** 压缩挡的账本与计时器:只在 digest 挡里攒东西,到点结一次账。 */
   private readonly digest = new DigestLedger();
+  // 补发保留所属窗口的标记。待查引用还没入账，定时结算不能提前释放它们。
+  private digestWindow = { discarded: false };
+  private pendingDigest = { discarded: false };
   private digestTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly setDigestMinutesSink?: (minutes: number) => void;
 
@@ -764,9 +787,17 @@ export class QQ2World implements World {
   private onModeLeft(before: QQMode, next: QQMode): void {
     if (before === 'digest' && next !== 'digest') {
       this.clearDigestTimer();
-      if (next === 'sleep') this.digest.reset();
+      if (next === 'sleep') this.discardDigest();
       else void this.settleDigest('debounce');
     }
+  }
+
+  private discardDigest(): void {
+    this.digestWindow.discarded = true;
+    this.pendingDigest.discarded = true;
+    this.digestWindow = { discarded: false };
+    this.pendingDigest = { discarded: false };
+    this.digest.reset();
   }
 
   /** 当前压缩窗口的分钟数:读配置(控制台与她自己的工具改的是同一处),缺省 10。 */
@@ -832,11 +863,12 @@ export class QQ2World implements World {
   private async settleDigest(trigger: 'flush' | 'debounce' = 'flush'): Promise<void> {
     this.clearDigestTimer();
     if (this.currentMode() === 'sleep') {
-      this.digest.reset();
+      this.discardDigest();
       return;
     }
     const snapshot = this.digest.take();
     if (!snapshot.entries.length) return;
+    this.digestWindow = { discarded: false };
     const host = this.host;
     if (!host) return;
     const text = renderDigest(snapshot.entries, {
@@ -1471,7 +1503,7 @@ export class QQ2World implements World {
     // 停之前把压缩窗口的计时器撤掉:进程退出时欠着的一个 setTimeout 会把结账推迟到
     // 下一次启动之后,而那时账本已经空了 —— 留着只会是噪音。
     this.clearDigestTimer();
-    this.digest.reset();
+    this.discardDigest();
     await this.driver?.stop();
   }
 
@@ -1788,12 +1820,13 @@ export class QQ2World implements World {
     const plan = planDelivery(mode, conv, { mention: mentionedSelf });
     const deferredMode = !plan.deliver && replyLookup ? mode : undefined;
     const recalled = this.isRecalled(conv, msg.message_id);
-    const wakeState = {
-      mentioned: mentionedSelf && !recalled,
+    const wakeState: WakeState = {
+      mentioned: conv.kind === 'group' && mentionedSelf && !recalled,
       archiveOnly: recalled || (!plan.deliver && mode === 'sleep'),
+      digestWindow: plan.accumulate ? (deferredMode ? this.pendingDigest : this.digestWindow) : undefined,
     };
     // 私聊照常合批;群里被@或引用回复她时立即投递
-    const trigger = conv.kind === 'group' && wakeState.mentioned ? 'flush' as const : 'debounce' as const;
+    const trigger = wakeState.mentioned ? 'flush' as const : 'debounce' as const;
     const messageRef = {
       conv,
       message_id: msg.message_id,
@@ -1836,8 +1869,12 @@ export class QQ2World implements World {
       : Promise.resolve();
     // 所有补发共用同一判定。撤回可能在原消息投递后、补发完成前到达，优先于点名。
     const pushFollowUp: PushFollowUp = async (event) => {
-      if (deferredMode) await replyGate;
-      const archiveOnly = wakeState.archiveOnly || this.isRecalled(conv, msg.message_id);
+      // 正文按攒批送出后也可能切入睡眠或压缩，此时补发仍要等引用归属明确。
+      const current = this.currentMode();
+      if (deferredMode || (replyLookup && conv.kind === 'group' && !wakeState.mentioned && current !== 'batch')) {
+        await replyGate;
+      }
+      const archiveOnly = wakeState.archiveOnly || wakeState.digestWindow?.discarded || this.isRecalled(conv, msg.message_id);
       const mention = !archiveOnly && wakeState.mentioned;
       return host.pushEvent({
         ...event,
@@ -2050,7 +2087,7 @@ export class QQ2World implements World {
       deferredMode?: QQMode;
       isUncaptured: boolean;
       knownReply?: { conv: Conv; ts: string; senderId?: string };
-      wakeState: { mentioned: boolean; archiveOnly: boolean };
+      wakeState: WakeState;
     },
   ): Promise<void> {
     const host = this.host;
@@ -2065,6 +2102,7 @@ export class QQ2World implements World {
       if (wake) {
         ctx.wakeState.mentioned = true;
         ctx.wakeState.archiveOnly = false;
+        ctx.wakeState.digestWindow = undefined;
         // 仅当原消息此前确实被模式压下（睡眠/压缩）且确认引用了 bot 自己，
         // 才在立即投递中补带原消息正文与附件；私聊/攒批不重复正文。
         const includeTriggering = ctx.deferredMode !== undefined;
@@ -2096,11 +2134,13 @@ export class QQ2World implements World {
         ctx.wakeState.archiveOnly = true;
       } else if (ctx.deferredMode === 'digest') {
         const nowMode = this.currentMode();
-        if (nowMode === 'sleep') {
+        if (nowMode === 'sleep' || ctx.wakeState.digestWindow?.discarded) {
           ctx.wakeState.archiveOnly = true;
         } else if (nowMode === 'digest') {
+          ctx.wakeState.digestWindow = this.digestWindow;
           this.accumulateDigest(ctx.deferredMsgEvent, ctx.conv);
         } else {
+          ctx.wakeState.digestWindow = undefined;
           // 查询期间由压缩切到攒批：将这条未唤醒的普通消息补结算出去，避免无声丢失。
           this.digest.push(ctx.deferredMsgEvent, ctx.conv);
           await this.settleDigest('debounce');
@@ -2162,8 +2202,8 @@ export class QQ2World implements World {
       typeof nicknameValue === 'string' && nicknameValue && nicknameValue !== PLACEHOLDER_NICKNAME
         ? nicknameValue
         : undefined;
-    const isSelf =
-      uid !== undefined && String(uid) === String(this.driver?.identity?.selfId);
+    const selfId = this.driver?.confirmedSelfId;
+    const isSelf = uid !== undefined && selfId !== undefined && String(uid) === String(selfId);
     const name = isSelf ? '你' : (nickname ?? (uid !== undefined ? String(uid) : '?'));
     const raw = n.content ?? n.message ?? n.raw_message;
     const segs = Array.isArray(raw) ? (raw as Segment[]) : [];
@@ -2294,7 +2334,7 @@ export class QQ2World implements World {
    */
   private recoverForwardSelfNodes(nodes: ForwardNode[]): ForwardNode[] {
     const host = this.host;
-    const selfId = this.driver?.identity?.selfId;
+    const selfId = this.driver?.confirmedSelfId;
     // 说明行不是协议里的话,不参与「有没有自身节点」与其后的时间窗判断
     const real = nodes.filter((n) => !n.note);
     if (!host || selfId === undefined || real.some((n) => n.userId === String(selfId))) {
@@ -2736,12 +2776,8 @@ export class QQ2World implements World {
       const selfBody = [part.text, imgMark, voiceMark].filter(Boolean).join(' ');
       const idTag = messageId !== undefined ? `#${messageId} ` : '';
       try {
-        // 只用当前连接已确认的账号（登录回包或当前连接事件 self_id），绝不沿用上次连接的缓存。
-        const confirmedSelfId = driver.confirmedSelfId;
-        const confirmedNickname =
-          driver.identityFresh && driver.identity && driver.identity.selfId === confirmedSelfId
-            ? driver.identity.nickname
-            : undefined;
+        const { selfId: confirmedSelfId, senderKey, meta } = confirmedSender(driver);
+        const sentSeq = driver.connectionSeq;
         const env = await host.pushEvent(
           {
             type: 'qq.self',
@@ -2763,13 +2799,8 @@ export class QQ2World implements World {
                       ],
                     }
                   : {}),
-            senderKey: confirmedSelfId !== undefined ? String(confirmedSelfId) : 'self',
-            meta: {
-              message_id: messageId,
-              ...(confirmedSelfId !== undefined ? { user_id: confirmedSelfId } : {}),
-              ...(confirmedNickname !== undefined ? { sender_name: confirmedNickname } : {}),
-              conv: target,
-            },
+            senderKey,
+            meta: { message_id: messageId, ...meta, conv: target },
           },
           { deliver: false },
         );
@@ -2782,7 +2813,7 @@ export class QQ2World implements World {
             ...(confirmedSelfId !== undefined ? { senderId: String(confirmedSelfId) } : {}),
           });
           if (confirmedSelfId === undefined) {
-            this.pendingSelfSentIds.set(midKey, driver.connectionSeq);
+            this.pendingSelfSentIds.set(midKey, sentSeq);
           }
         }
       } catch (e) {
@@ -3043,13 +3074,14 @@ export class QQ2World implements World {
     const fileLabel = `「${file.name}」（${formatBytes(file.bytes.byteLength)}）`;
     const receipt = `[桥确认 → ${dest}] 桥已返回文件 ID，对应文件 ${fileLabel}。文件是否可见，以 QQ 聊天记录或群文件为准。`;
     try {
+      const { senderKey, meta } = confirmedSender(driver);
       await host.pushEvent({
         type: 'qq.self',
         source: EVENT_SOURCE,
         ts: nowIso(this.timezone),
         text: `[${this.convLabel(target)} ${shortTime(this.timezone)}] 你: [桥已返回文件 ID] ${fileLabel}`,
-        senderKey: String(driver.identity?.selfId ?? 'self'),
-        meta: { conv: target, user_id: driver.identity?.selfId, sender_name: driver.identity?.nickname, file_id: fileId },
+        senderKey,
+        meta: { conv: target, ...meta, file_id: fileId },
       }, { deliver: false });
     } catch {
       return `${receipt}\n本地回录失败，别重发。`;

@@ -44,6 +44,17 @@ export class MockNapCat {
   holdSendReplies = false;
   /** 测试身份初始化慢/挂起：暂不回复 get_login_info。 */
   holdLoginInfo = false;
+  /** 登录号已返回，群资料仍在途。 */
+  holdGroupInfo = false;
+  private heldGroupReplies: Array<() => void> = [];
+
+  get pendingGroupInfo(): number {
+    return this.heldGroupReplies.length;
+  }
+
+  releaseGroupInfo(): void {
+    for (const reply of this.heldGroupReplies.splice(0)) reply();
+  }
   /** 测试 get_msg 慢/挂起：暂不回复 get_msg。 */
   holdGetMsg = false;
   private heldSendReplies: Array<() => void> = [];
@@ -153,13 +164,16 @@ export class MockNapCat {
           ok({ user_id: this.opts.selfId, nickname: this.opts.selfNickname });
         }
         return;
-      case 'get_group_info':
-        ok({
+      case 'get_group_info': {
+        const reply = () => ok({
           group_id: this.opts.groupId,
           group_name: this.opts.groupName,
           member_count: 42,
         });
+        if (this.holdGroupInfo) this.heldGroupReplies.push(reply);
+        else reply();
         return;
+      }
       case 'get_group_member_info':
         ok({
           group_id: this.opts.groupId,

@@ -17,6 +17,7 @@ import { nullLogger } from 'cortico/core/util.ts';
 import type { EventEnvelope, Logger, PushOptions, WorldHost } from 'cortico/core/types.ts';
 import { functionCall, functionResult } from 'cortico/protocol/open-responses/context.ts';
 import { responsesInput } from 'cortico/providers/transport/responses-input.ts';
+import { listenForFetch } from './helpers/http-server.ts';
 import { MockNapCat } from './helpers/mock-napcat.ts';
 import { animatedGif, GIF_COLORS, GIF_HEIGHT, GIF_WIDTH } from './helpers/gif.ts';
 import { QQ2World } from '../src/world.ts';
@@ -152,9 +153,7 @@ async function serveImage(png: Uint8Array): Promise<typeof imageServer> {
     }
     res.writeHead(404).end();
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
+  const port = await listenForFetch(server);
   return {
     url: (name: string) => `http://127.0.0.1:${port}/${name}`,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
@@ -1280,6 +1279,155 @@ describe('群消息按模式投递(真回路)', () => {
     await Promise.all([start, waiting]);
   });
 
+  it('登录号可用于点名，但 waitReady 要等群资料完成，旧连接不能覆盖新身份', async () => {
+    await mod.stop();
+    mock.holdGroupInfo = true;
+    const start = mod.start(host.host);
+    await waitUntil(() => mock.pendingGroupInfo === 1);
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'at', data: { qq: SELF } }] });
+    await waitUntil(() => host.messageCount() === 1);
+    expect(host.lastMessageOpts()).toEqual({ trigger: 'flush' });
+    await expect(mod.waitReady(100)).rejects.toThrow('等待WS就绪超时');
+    mock.opts.selfId = 6000;
+    mock.opts.selfCard = '新名片';
+    mock.dropClients();
+    await start;
+    await waitUntil(() => mock.pendingGroupInfo === 2);
+    const ready = mod.waitReady();
+    mock.releaseGroupInfo();
+    await ready;
+    expect(mod.getConnection()).toMatchObject({ selfId: 6000, groups: [{ id: GROUP, card: '新名片' }] });
+  });
+
+  it('换号登录回包前，文件回录与合并转发只认新连接观察到的账号', async () => {
+    mock.opts.selfId = 6000;
+    mock.holdLoginInfo = true;
+    mock.dropClients();
+    await waitUntil(() => mock.connected && mod.getConnection().connected);
+    const [file] = host.internBlobs([{ bytes: Buffer.from('hello'), mime: 'text/plain' }]);
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'unknown-account' } };
+    await callTool('qq2_draft', { to: `group:${GROUP}`, file, filename: 'unknown.txt' });
+    expect(await callTool('qq2_confirm', { decision: 'send' })).toContain('桥确认');
+    const unknown = host.pushed.find(p => p.event.type === 'qq.self')!.event;
+    expect(unknown.senderKey).toBe('self');
+    expect(unknown.meta?.user_id).toBeUndefined();
+    expect(unknown.meta?.sender_name).toBeUndefined();
+
+    mock.setMockForward('switch', [
+      { sender: { user_id: SELF, nickname: '旧号' }, content: '之前' },
+      { sender: { user_id: 6000, nickname: '新号' }, content: '现在' },
+    ]);
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'forward', data: { id: 'switch' } }] });
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.forward'));
+    const text = host.pushed.find(p => p.event.type === 'qq.forward')!.event.text;
+    mock.fileUploadReply = { status: 'ok', retcode: 0, data: { file_id: 'new-account' } };
+    await callTool('qq2_draft', { to: `group:${GROUP}`, file, filename: 'test.txt' });
+    expect(await callTool('qq2_confirm', { decision: 'send' })).toContain('桥确认');
+    const sent = host.pushed.find(p => p.event.meta?.file_id === 'new-account')!.event;
+    expect(sent.senderKey).toBe('6000');
+    expect(sent.meta?.user_id).toBe(6000);
+    expect(sent.meta?.sender_name).toBeUndefined();
+    expect(text).toContain('旧号(5000): 之前');
+    expect(text).toContain('你(6000): 现在');
+    expect(mod.getConnection()).toMatchObject({ selfId: 6000, nickname: '' });
+    expect(mod.envPromptVars()['qq.identity']).toContain('6000');
+
+    const queries: unknown[] = [];
+    host.host.store.range = query => {
+      queries.push(query);
+      return [];
+    };
+    mock.setMockForward('recover', [{
+      sender: { user_id: PEER }, content: '对方原文', message_type: 'private', time: 1700000000,
+    }]);
+    mock.emitGroupMessage({ user_id: 111, segments: [{ type: 'forward', data: { id: 'recover' } }] });
+    await waitUntil(() => host.pushed.filter(p => p.event.type === 'qq.forward').length === 2);
+    expect(queries).toContainEqual(expect.objectContaining({ senderKey: '6000' }));
+  });
+
+  it.each(['sleep', 'digest', 'batch'] as const)('攒批下引用 bot，转写完成时模式已变为 %s', async mode => {
+    mock.holdGetMsg = true;
+    mock.setMockMsg(99, { sender: { user_id: SELF }, message: '旧消息' });
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'reply', data: { id: '99' } },
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    await waitUntil(() => !!finish && host.messageCount() === 1);
+    mod.setMode(mode);
+    finish('语音补充');
+    const transcript = () => host.pushed.find(p => p.event.type === 'qq.transcript');
+    if (mode === 'batch') await waitUntil(() => !!transcript());
+    else {
+      // 让转写回包先发出，用同一 WS 上的下一条私聊确认客户端已处理该回包。
+      await new Promise<void>(resolve => setImmediate(resolve));
+      mock.emitPrivateMessage({ user_id: PEER, segments: [{ type: 'text', data: { text: '同步' } }] });
+      await waitUntil(() => host.messageCount() === 2);
+      expect(transcript()).toBeUndefined();
+    }
+    mock.releaseGetMsg();
+    await waitUntil(() => !!transcript() && host.pushed.some(p => p.event.type === 'qq.reply.uncaptured'));
+    if (mode === 'batch') expect(transcript()!.opts?.deliver).not.toBe(false);
+    else expect(transcript()!.opts).toEqual({ trigger: 'flush' });
+  });
+
+  it.each(['丢弃', '结算'] as const)('压缩窗口%s后切回攒批，转写跟随原消息', async action => {
+    mod.setMode('digest');
+    let finish!: (text: string) => void;
+    mock.transcribeVoice = () => new Promise<string>(resolve => { finish = resolve; });
+    mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    await waitUntil(() => !!finish && host.messageCount() === 1);
+    if (action === '结算') mod.setMode('batch');
+    mod.setMode('sleep');
+    mod.setMode('batch');
+    finish('迟到的转写');
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.transcript'));
+    const transcript = host.pushed.find(p => p.event.type === 'qq.transcript')!;
+    expect(transcript.opts?.deliver === false).toBe(action === '丢弃');
+    expect(digests()).toHaveLength(action === '丢弃' ? 0 : 1);
+  });
+
+  it.each([SELF, PEER])('丢弃压缩窗口后查到引用作者 %s，仅引用 bot 可唤醒', async author => {
+    mod.setMode('digest');
+    mock.holdGetMsg = true;
+    mock.setMockMsg(99, { sender: { user_id: author }, message: '旧消息' });
+    mock.emitGroupMessage({ user_id: 111, segments: [
+      { type: 'reply', data: { id: '99' } },
+      { type: 'text', data: { text: '稍后才能判定' } },
+    ] });
+    await waitUntil(() => host.messageCount() === 1);
+    mod.setMode('sleep');
+    mod.setMode('batch');
+    mock.holdGetMsg = false;
+    mock.releaseGetMsg();
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.reply.uncaptured'));
+    const reply = host.pushed.find(p => p.event.type === 'qq.reply.uncaptured')!;
+    expect(reply.opts).toEqual(author === SELF ? { trigger: 'flush' } : { deliver: false });
+    expect(digests()).toHaveLength(0);
+  });
+
+  it('私聊引用已知 bot 消息不对转写强制 flush', async () => {
+    await callTool('qq2_draft', { to: `private:${PEER}`, text: '私聊原文' });
+    await callTool('qq2_confirm', { decision: 'send' });
+    mock.transcribeVoice = () => '私聊补充';
+    mock.emitPrivateMessage({ user_id: PEER, segments: [
+      { type: 'reply', data: { id: String(mock.outbox.at(-1)!.message_id) } },
+      { type: 'record', data: { file: 'a.amr' } },
+      { type: 'record', data: { file: 'b.amr' } },
+    ] });
+    await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.transcript'));
+    for (const p of host.pushed.filter(p => p.event.type !== 'qq.self')) {
+      expect(p.opts?.deliver).not.toBe(false);
+      expect(p.opts?.trigger).not.toBe('flush');
+      expect(p.event.meta?.mention).toBeUndefined();
+    }
+  });
+
   it('睡眠也管住群里的其他普通事件(别人互戳同样是只落库)', async () => {
     await reboot('sleep');
     mock.emitPoke({ user_id: 111, target_id: 222 });
@@ -1420,6 +1568,7 @@ async function expectBinaryHandoff(world: QQ2World, id: string, filename: string
   const args = { attachment_id: id };
   const attachment = await tool.handler(args, {} as never);
   if (typeof attachment === 'string') throw new Error(attachment);
+  if (!attachment.blobs?.length) throw new Error(attachment.text);
   const logBlobs = new LogBlobStore(dataDir);
   const refs = Core.prototype.internBlobs.call({ logBlobs }, attachment.blobs)!;
   expect(refs).toEqual([expect.objectContaining({ handle: expect.stringMatching(/^log:.*\.bin$/), name: filename })]);

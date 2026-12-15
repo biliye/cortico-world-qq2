@@ -96,6 +96,8 @@ export class OneBotDriver {
   identityFresh = false;
   /** 当前连接序号（每次建立新 WS 连接递增），用于区分跨连接缓存 */
   connectionSeq = 0;
+  /** 登录号先供消息判定使用；群资料查询也结束才算该连接就绪。 */
+  private readySeq = 0;
   /** 当前连接收到的事件中观察到的 self_id（断线或重连时清空，绝不沿用旧连接） */
   private observedSelfId?: number;
   connected = false;
@@ -116,8 +118,10 @@ export class OneBotDriver {
   /** 热改监听群号:更新列表,已连接则后台刷新身份(新群补群名/群昵称) */
   setGroups(groups: number[]): void {
     this.groups = [...groups];
-    if (this.connected) {
-      void this.initIdentity().catch((err) => {
+    const ws = this.ws;
+    if (this.connected && ws) {
+      void this.initIdentity(ws).catch((err) => {
+        if (this.ws !== ws) return;
         this.log.warn('热改后身份刷新失败', {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -149,7 +153,7 @@ export class OneBotDriver {
 
   /** 等待连接就绪(已就绪则立即返回);超时reject。测试/联调辅助。 */
   waitReady(timeoutMs = 10000): Promise<void> {
-    if (this.connected && this.identityFresh && this.identity) return Promise.resolve();
+    if (this.connected && this.readySeq === this.connectionSeq) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         remove();
@@ -277,9 +281,10 @@ export class OneBotDriver {
       void (async () => {
         let identityOk = false;
         try {
-          await this.initIdentity();
+          await this.initIdentity(ws);
           identityOk = true;
         } catch (err) {
+          if (this.ws !== ws) return settle();
           this.log.warn('身份初始化失败(连接仍可用,稍后重试)', {
             error: err instanceof Error ? err.message : String(err),
           });
@@ -289,7 +294,7 @@ export class OneBotDriver {
           return;
         }
         if (identityOk) {
-          for (const cb of [...this.readyCbs]) cb();
+          this.notifyReady();
         } else {
           this.scheduleIdentityRetry(ws);
         }
@@ -363,18 +368,24 @@ export class OneBotDriver {
     }
   }
 
+  private notifyReady(): void {
+    this.readySeq = this.connectionSeq;
+    for (const cb of [...this.readyCbs]) cb();
+  }
+
   private scheduleIdentityRetry(ws: WebSocket): void {
     this.clearIdentityRetry();
     this.identityRetryTimer = setTimeout(() => {
       this.identityRetryTimer = undefined;
       if (this.stopped || this.ws !== ws || !this.connected) return;
-      void this.initIdentity().then(
+      void this.initIdentity(ws).then(
         () => {
           if (!this.stopped && this.ws === ws) {
-            for (const cb of [...this.readyCbs]) cb();
+            this.notifyReady();
           }
         },
         (err) => {
+          if (this.ws !== ws) return;
           this.log.warn('身份重试仍失败', {
             error: err instanceof Error ? err.message : String(err),
           });
@@ -409,11 +420,12 @@ export class OneBotDriver {
   }
 
   /** 连上后查 自身账号→逐个监听群的群名/自己的群昵称,填identity */
-  private async initIdentity(): Promise<void> {
+  private async initIdentity(ws: WebSocket): Promise<void> {
     const login = (await this.callApi('get_login_info')) as {
       user_id?: number;
       nickname?: string;
     };
+    if (this.ws !== ws) return;
     const selfId = Number(login?.user_id);
     const nickname = String(login?.nickname ?? '');
     if (!Number.isFinite(selfId) || selfId <= 0) {
@@ -439,12 +451,14 @@ export class OneBotDriver {
         };
         if (gi?.group_name) groupName = String(gi.group_name);
       } catch (err) {
+        if (this.ws !== ws) return;
         this.log.warn('get_group_info失败', {
           gid,
           error: err instanceof Error ? err.message : String(err),
         });
       }
 
+      if (this.ws !== ws) return;
       let card = nickname;
       try {
         const mi = (await this.callApi('get_group_member_info', {
@@ -453,11 +467,13 @@ export class OneBotDriver {
         })) as { card?: string; nickname?: string };
         card = String(mi?.card || mi?.nickname || nickname);
       } catch (err) {
+        if (this.ws !== ws) return;
         this.log.warn('get_group_member_info失败', {
           gid,
           error: err instanceof Error ? err.message : String(err),
         });
       }
+      if (this.ws !== ws) return;
       groups.set(gid, { groupName, card });
     }
 
@@ -502,6 +518,10 @@ export class OneBotDriver {
       const sid = Number(msg.self_id);
       if (Number.isFinite(sid) && sid > 0) {
         this.observedSelfId = sid;
+        // 已观察到换号时，提示词和连接面板也不能继续显示旧号的名片。
+        if (!this.identityFresh && this.identity?.selfId !== sid) {
+          this.identity = { selfId: sid, nickname: '', groups: new Map() };
+        }
       }
       for (const cb of this.eventCbs) {
         try {
