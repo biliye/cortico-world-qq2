@@ -73,8 +73,8 @@ describe('modeAwareHost', () => {
     expect(recorded[1]?.opts).toEqual({ trigger: 'flush' });
   });
 
-  it('三种模式下私聊事件都不被动', async () => {
-    for (const mode of ['batch', 'digest', 'sleep'] as const) {
+  it('四种模式下私聊事件都不受影响', async () => {
+    for (const mode of ['batch', 'count', 'digest', 'sleep'] as const) {
       const recorded: Recorded[] = [];
       await hostWith(mode, recorded).pushEvent(privateMessage(), { trigger: 'debounce' });
       expect(recorded[0]?.opts, mode).toEqual({ trigger: 'debounce' });
@@ -84,7 +84,7 @@ describe('modeAwareHost', () => {
   it('调用方显式写的 deliver:false 优先,各模式都不改写它', async () => {
     // 她自己发出去那条 qq.self 的回录就是这种:只落库。
     const self = { ...groupMessage(), type: 'qq.self' };
-    for (const mode of ['batch', 'digest', 'sleep'] as const) {
+    for (const mode of ['batch', 'count', 'digest', 'sleep'] as const) {
       const recorded: Recorded[] = [];
       await hostWith(mode, recorded).pushEvent(self, { deliver: false });
       expect(recorded[0]?.opts, mode).toEqual({ deliver: false });

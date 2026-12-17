@@ -24,7 +24,7 @@ describe('convOf', () => {
 });
 
 describe('isQQMode / normalizeQQMode', () => {
-  it('只认三个档位，旧版 focus 通过 normalizeQQMode 兼容成 batch', () => {
+  it('只认四个档位，旧版 focus 通过 normalizeQQMode 兼容成 batch', () => {
     for (const m of QQ_MODES) {
       expect(isQQMode(m)).toBe(true);
       expect(normalizeQQMode(m)).toBe(m);
@@ -49,6 +49,11 @@ describe('planDelivery', () => {
   it('攒批:普通群消息不动调用方 trigger；点名找她时一律 flush', () => {
     expect(planDelivery('batch', group)).toEqual({ deliver: true });
     expect(planDelivery('batch', group, { mention: true })).toEqual({ deliver: true, trigger: 'flush' });
+  });
+
+  it('按条数只攒普通群事件，点名立即投递', () => {
+    expect(planDelivery('count', group)).toEqual({ deliver: false, count: true });
+    expect(planDelivery('count', group, { mention: true })).toEqual({ deliver: true, trigger: 'flush' });
   });
 
   it('睡眠:群里每条都只落库,不进投递队列', () => {

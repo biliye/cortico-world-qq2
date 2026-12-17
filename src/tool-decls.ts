@@ -6,6 +6,7 @@
  */
 import type { ToolDef } from 'cortico/core/types.ts';
 import { IMAGE_KIND_IDS } from './labels.ts';
+import { COUNT_MAX } from './config.ts';
 import { QQ_MODES } from './modes.ts';
 import { HISTORY_TOOL_DECLS } from './onebot/history-tools.ts';
 
@@ -34,6 +35,8 @@ export const MODE_DECL: Omit<ToolDef, 'handler'> = {
   description:
     'Choose how group-chat QQ messages reach you. "batch": hold group messages briefly and hand them over as one batch '
     + 'once the room goes quiet; a direct @mention, quote-reply to your message, or poke to you still wakes you at once (the default). '
+    + '"count": deliver full messages per group at count (default 5) or seconds from the first message (default 30), whichever comes first. '
+    + 'Mentions, replies to you and pokes to you still wake you immediately. '
     + '"digest": keep group messages in a window and hand over one compact summary per window (default 10 minutes); '
     + 'a direct @mention, quote-reply to you, or poke to you still wakes you at once. '
     + '"sleep": keep recording group messages but stop waking you, and do not pile them up for later; read them '
@@ -48,7 +51,15 @@ export const MODE_DECL: Omit<ToolDef, 'handler'> = {
       mode: {
         type: 'string',
         enum: [...QQ_MODES],
-        description: 'batch=攒批(默认)、digest=压缩、sleep=睡眠。',
+        description: 'batch=攒批(默认)、count=按条数、digest=压缩、sleep=睡眠。',
+      },
+      count: {
+        type: 'integer', minimum: 1, maximum: COUNT_MAX.count,
+        description: 'Only for "count": messages per group per batch (default 5). Omit to keep the setting.',
+      },
+      seconds: {
+        type: 'integer', minimum: 1, maximum: COUNT_MAX.seconds,
+        description: 'Only for "count": maximum seconds from the first message (default 30). Omit to keep the setting.',
       },
       minutes: {
         type: 'number',

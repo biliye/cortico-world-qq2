@@ -63,6 +63,7 @@ export interface ConsoleContext {
   log: () => Logger;
   getConnection: () => ConnectionSnapshot;
   currentMode: () => QQMode;
+  countLabel: () => string;
   currentDigestMinutes: () => number;
 }
 
@@ -110,7 +111,7 @@ export function buildWebUiDecl(ctx: ConsoleContext): WorldWebUiDecl {
         label: '群聊模式',
         value: curMode === 'digest'
           ? `${MODE_LABEL.digest}(digest, ${ctx.currentDigestMinutes()} 分钟)`
-          : `${MODE_LABEL[curMode]}(${curMode})`,
+          : curMode === 'count' ? ctx.countLabel() : `${MODE_LABEL[curMode]}(${curMode})`,
         // 睡眠时这颗灯按灰画:不是故障,是它此刻本来就不该看群。
         ...(curMode === 'sleep' ? { tone: 'off' as const } : {}),
       },
@@ -160,7 +161,7 @@ export function buildWebUiDecl(ctx: ConsoleContext): WorldWebUiDecl {
           },
           {
             name: 'qq.digest',
-            description: '压缩挡的窗口长度(分钟)。攒批/睡眠挡下这个值不影响任何行为。',
+            description: '压缩挡的窗口长度(分钟)。只在压缩档生效。',
           },
           {
             name: 'qq.split',

@@ -1,7 +1,7 @@
 /**
  * QQ World(第二份,id `qq2`)核心调度层。
  *
- * 负责连接生命周期、群聊三档投递模式（攒批/压缩/睡眠）与压缩账本、入站事件与唤醒状态机、
+ * 负责连接生命周期、群聊四档投递模式与批次管理、入站事件与唤醒状态机、
  * 动态环境提示词变量；工具声明、媒体辅助、合并转发展开、控制台面板、出站发送与工具处理器
  * 已拆分至同目录 `tool-decls.ts` / `world-media.ts` / `world-forward.ts` / `world-console.ts` /
  * `world-send.ts` / `world-tools.ts`。
@@ -9,6 +9,7 @@
 import { fileURLToPath } from 'node:url';
 import type {
   BlobInput,
+  EventEnvelope,
   Logger,
   PushOptions,
   ToolDef,
@@ -20,6 +21,9 @@ import { nowIso, nullLogger, shortTime } from 'cortico/core/util.ts';
 import { transcribeVoice } from './asr.ts';
 import {
   ASR_DEFAULTS,
+  COUNT_DEFAULTS,
+  validCountValue,
+  type QQCountConfig,
   DIGEST_DEFAULTS,
   FILES_DEFAULTS,
   sendSplitDelimiter,
@@ -30,6 +34,7 @@ import {
   type QQSendSplitConfig,
   type QQVoiceConfig,
 } from './config.ts';
+import { CountBatches } from './count-batches.ts';
 import { DigestLedger, renderDigest } from './digest.ts';
 import { FileLibrary, formatBytes } from './files.ts';
 import { ImageLibrary, type PrecheckResult } from './images.ts';
@@ -105,20 +110,23 @@ interface WakeState {
   mentioned: boolean;
   archiveOnly: boolean;
   digestWindow?: { discarded: boolean };
+  countWindow?: { discarded: boolean };
 }
 
 /**
- * 包装器在「压缩挡」里要回调 World 的那一下:把这条并进窗口账本。
+ * 包装器在压缩与按条数模式中回调 World，分别管理摘要与原文。
  * 为什么放在包装层的钩子里而不是各推送点:账本要的正是「过了一遍投递策略、确实
  * 被压下来的那些事件」—— 她自己发出去的回录(显式 deliver:false)不该进来。
  */
 export interface ModeAwareHooks {
+  onCount?: (event: PushedEvent, stored: EventEnvelope, group: number) => void;
+  beforeWake?: (group: number) => Promise<void>;
   onAccumulate?: (event: PushedEvent, conv: NonNullable<ReturnType<typeof convOf>>) => void;
 }
 
 /**
  * 把 WorldHost 原样透传,只给 pushEvent 加一层模式策略:带会话的事件按当前模式决定
- * 「投递」「仅落库」或「仅落库 + 进压缩账本」。
+ * 「投递」「仅落库」或「仅落库 + 进批次」。
  *
  * 为什么包在 host 上、而不是在每个推送点各判一次:模式是这个 World 的**投递总策略**,
  * 一个地方说得清;而推送点有十几处(消息、识图、撤回、入退群、表情、戳、转发、引用补取、
@@ -135,9 +143,22 @@ export function modeAwareHost(real: WorldHost, modeOf: () => QQMode, hooks: Mode
           // 调用方显式写的 deliver:false(她自己发出去那条 qq.self 回录)优先,模式不改写它。
           if (options?.deliver === false) return target.pushEvent(event, options);
           const conv = convOf(event);
-          const plan = planDelivery(modeOf(), conv, {
+          const mode = modeOf();
+          const plan = planDelivery(mode, conv, {
             mention: event.meta?.[MENTION_META_KEY] === true,
           });
+          if (mode === 'count' && conv?.kind === 'group') {
+            if (plan.count) {
+              return target.pushEvent(event, { deliver: false }).then(stored => {
+                hooks.onCount?.(event, stored, conv.id);
+                return stored;
+              });
+            }
+            // 同群原文搭车，点名本身只触发一次 flush。
+            if (hooks.beforeWake) {
+              return hooks.beforeWake(conv.id).then(() => target.pushEvent(event, { trigger: 'flush' }));
+            }
+          }
           if (!plan.deliver) {
             // 压缩挡:先记账,再按「仅落库」交给 core —— 原始事件一条不丢,她要细节能翻历史。
             if (plan.accumulate && conv) hooks.onAccumulate?.(event, conv);
@@ -166,7 +187,8 @@ interface QQWorldConfig {
   /** 群聊模式初值;缺省用 DEFAULT_MODE(攒批) */
   mode?: QQMode;
   /** 共享的活跃配置对象(控制台热改 `worlds.qq2.mode` 时原地写入这里) */
-  liveConfig?: { mode?: unknown };
+  liveConfig?: { mode?: unknown; count?: QQCountConfig };
+  count?: QQCountConfig;
   /** 压缩挡的窗口长度;按引用读,控制台改完下一个窗口生效 */
   digest?: QQDigestConfig;
   /** 发送拆句旋钮(按引用传,热生效);缺省用 SPLIT_DEFAULTS */
@@ -200,7 +222,7 @@ interface QQWorldDeps {
   gate?: QQGatePanelDeps;
   voiceCredential?: { configured(): boolean; save(key: string): void };
   /** 模式变更的持久化回调(装配层写回 `worlds.qq2.mode`);缺省只改运行态。 */
-  setMode?: (mode: QQMode) => void;
+  setMode?: (mode: QQMode, count?: QQCountConfig) => void;
   /** 压缩周期的持久化回调(装配层写回 `worlds.qq2.digest.minutes`);缺省只改运行态。 */
   setDigestMinutes?: (minutes: number) => void;
   /**
@@ -221,8 +243,9 @@ export class QQ2World implements World {
 
   /** 群聊模式(运行态副本;初值来自配置,她切换或控制台修改时同步) */
   private mode: QQMode;
-  private readonly liveConfig?: { mode?: unknown };
-  private readonly setModeSink?: (mode: QQMode) => void;
+  private readonly liveConfig?: QQWorldConfig['liveConfig'];
+  private readonly setModeSink?: QQWorldDeps['setMode'];
+  private countBatches?: CountBatches;
 
   /** 压缩挡的账本与计时器:只在 digest 挡里攒东西,到点结一次账。 */
   private readonly digest = new DigestLedger();
@@ -374,17 +397,36 @@ export class QQ2World implements World {
    * - 切到攒批 → 当场结一次账(这些消息本来就该到她手上只是晚了一点);
    * - 切到睡眠 → 直接丢掉账本,不叫醒她(睡就是不听;原始事件仍在事件库里)。
    */
-  setMode(mode: QQMode): QQMode {
+  setMode(mode: QQMode, count?: QQCountConfig): QQMode {
     const before = this.currentMode();
     this.mode = mode;
     if (this.liveConfig) this.liveConfig.mode = mode;
-    this.setModeSink?.(mode);
+    if (count) {
+      const target = this.liveConfig ?? this.cfg;
+      Object.assign(target.count ??= { ...COUNT_DEFAULTS }, count);
+    }
+    this.setModeSink?.(mode, count);
+    if (mode === 'count') this.countBatches?.refresh();
     this.onModeLeft(before, mode);
     this.log.info('群聊模式已切换', { from: before, to: mode });
     return mode;
   }
 
+  private countLabel(): string {
+    const { count, seconds } = this.currentCount();
+    return `按条数(count, 每群 ${count} 条，首条起最多 ${seconds} 秒)`;
+  }
+
+  currentCount(): QQCountConfig {
+    const cfg = this.liveConfig?.count ?? this.cfg.count;
+    return {
+      count: validCountValue(cfg?.count, 'count') ? cfg.count : COUNT_DEFAULTS.count,
+      seconds: validCountValue(cfg?.seconds, 'seconds') ? cfg.seconds : COUNT_DEFAULTS.seconds,
+    };
+  }
+
   private onModeLeft(before: QQMode, next: QQMode): void {
+    if (before === 'count' && next !== 'count') this.countBatches?.close(next === 'sleep');
     if (before === 'digest' && next !== 'digest') {
       this.clearDigestTimer();
       if (next === 'sleep') this.discardDigest();
@@ -586,6 +628,7 @@ export class QQ2World implements World {
     const newGroups = new Set(groups.filter((g) => Number.isFinite(g)));
     const newPrivates = new Set(privates.filter((p) => Number.isFinite(p)));
 
+    for (const id of oldGroups) if (!newGroups.has(id)) this.countBatches?.discard(id);
     this.watchedGroups = newGroups;
     this.watchedPrivates = newPrivates;
     this.cachedDynamicContext = undefined;
@@ -637,7 +680,9 @@ export class QQ2World implements World {
     const curMode = this.currentMode();
     const mode = curMode === 'digest'
       ? `${MODE_LABEL.digest}(digest, 每 ${minutes} 分钟一份摘要)`
-      : `${MODE_LABEL[curMode]}(${curMode})`;
+      : curMode === 'count'
+        ? this.countLabel()
+        : `${MODE_LABEL[curMode]}(${curMode})`;
     const delimiter = sendSplitDelimiter(this.cfg.split);
     const split = this.cfg.split?.enabled === false
       ? '自动拆句已关闭，草稿会整段发出。'
@@ -698,6 +743,7 @@ export class QQ2World implements World {
       log: () => this.log,
       getConnection: () => this.getConnection(),
       currentMode: () => this.currentMode(),
+      countLabel: () => this.countLabel(),
       currentDigestMinutes: () => this.currentDigestMinutes(),
     };
   }
@@ -710,7 +756,16 @@ export class QQ2World implements World {
   async start(host: WorldHost): Promise<void> {
     // 一切推送都从这层走:群事件按当前模式决定投递还是仅落库(见 modeAwareHost)。
     // 其余 host 成员(store / log / modelFacts / drainPendingEvents…)也经包装透传。
+    const batches = new CountBatches(host, this.timezone, () => this.currentCount(), () => this.currentMode() === 'count');
+    this.countBatches = batches;
     this.host = modeAwareHost(host, () => this.currentMode(), {
+      onCount: (event, stored, group) => {
+        if (this.countBatches !== batches || this.mode === 'sleep' || !this.watchedGroups.has(group)) return;
+        if (event.type === 'qq.message' && this.isRecalled({ kind: 'group', id: group }, String(event.meta?.message_id))) return;
+        batches.add(group, event, stored);
+        if (this.mode !== 'count') void batches.flush(group);
+      },
+      beforeWake: group => batches.flush(group, 'piggyback'),
       onAccumulate: (event, conv) => this.accumulateDigest(event, conv),
     });
     this.log = host.log;
@@ -796,6 +851,8 @@ export class QQ2World implements World {
     // 下一次启动之后,而那时账本已经空了 —— 留着只会是噪音。
     this.clearDigestTimer();
     this.discardDigest();
+    this.countBatches?.close(true);
+    this.countBatches = undefined;
     await this.driver?.stop();
   }
 
@@ -885,11 +942,12 @@ export class QQ2World implements World {
    */
   private enqueueMessage(msg: OneBotGroupMessage, conv: Conv): void {
     // 睡眠时收到的普通群消息不能因排队或下载期间切换模式而补投。
+    const receivedAtMs = Date.now();
     const arrivedAsleep = conv.kind === 'group' && this.currentMode() === 'sleep';
     const key = `${conv.kind}:${conv.id}`;
     const prev = this.convChains.get(key) ?? Promise.resolve();
     const next = prev
-      .then(() => this.handleMessage(msg, conv, arrivedAsleep))
+      .then(() => this.handleMessage(msg, conv, arrivedAsleep, receivedAtMs))
       .catch((e) => {
         this.log.error('消息处理异常', { err: String(e), conv });
       });
@@ -899,7 +957,7 @@ export class QQ2World implements World {
     });
   }
 
-  private async handleMessage(msg: OneBotGroupMessage, conv: Conv, arrivedAsleep: boolean): Promise<void> {
+  private async handleMessage(msg: OneBotGroupMessage, conv: Conv, arrivedAsleep: boolean, receivedAtMs: number): Promise<void> {
     const host = this.host!;
     const idn = this.driver?.identity;
     const selfId = this.resolveSelfId(msg);
@@ -914,6 +972,8 @@ export class QQ2World implements World {
 
     /** 这个会话要不要把新图的字节挂进上下文;重复图无论如何都不挂。 */
     const attachAllowed = this.shouldAttachImages(conv);
+    // 按条数时先交正文和占位，慢媒体走已有补发路径，避免阻塞本群的首条计时和点名。
+    const deferMedia = conv.kind === 'group' && this.currentMode() === 'count';
 
     // 图片渲染策略(外挂视觉,群/私聊同处理)。被动开启时,每张图先做一次限时的
     // 内容去重预判(下载+算hash+查重复,不跑VLM);时限内出结果(命中或下载失败)
@@ -936,7 +996,7 @@ export class QQ2World implements World {
           return { url, gif, id: vision.registerImage(url, { gif, name: extractImageName(data) }) };
         });
       const precheck =
-        passive && items.length
+        !deferMedia && passive && items.length
           ? await Promise.all(items.map((it) => vision.precheckDup(it.id)))
           : items.map(() => null);
 
@@ -969,7 +1029,7 @@ export class QQ2World implements World {
           };
         });
       const cardPrecheck =
-        passive && cardItems.some((it) => it.id)
+        !deferMedia && passive && cardItems.some((it) => it.id)
           ? await Promise.all(cardItems.map((it) => (it.id ? vision.precheckDup(it.id) : null)))
           : cardItems.map(() => null);
 
@@ -1000,7 +1060,7 @@ export class QQ2World implements World {
         });
       // 有时限的取回:时限内做完就把结论内联进这条消息(字节同时作为附件挂上去),
       // 没做完先给占位符,结果作为单独的 qq.image 事件随后到(见下面的收尾块)。
-      const early = items.length
+      const early = !deferMedia && items.length
         ? await Promise.all(items.map((it) => images.precheckWithin(it.id, this.cfg.images?.waitMs ?? 2500)))
         : [];
       let idx = 0;
@@ -1045,14 +1105,14 @@ export class QQ2World implements World {
       ? this.fetchUncapturedReply(driver, uncapturedReplyId, selfId)
       : undefined;
 
-    const inbound = await this.prepareInboundFiles(msg, conv);
+    const inbound = await this.prepareInboundFiles(msg, conv, deferMedia);
     const asr = this.cfg.asr ?? ASR_DEFAULTS;
     const recordCount = msg.message?.filter((seg) => seg.type === 'record').length ?? 0;
     const voice = asr.enabled && driver && recordCount > 0
       ? transcribeVoice(driver, msg.message_id, asr.timeoutMs)
       : undefined;
     // OneBot 只按消息号返回一份文字。多段语音的结果随整条消息补发，避免认错语音段。
-    const inlineVoice = voice && recordCount === 1;
+    const inlineVoice = !deferMedia && voice && recordCount === 1;
     const transcript = inlineVoice ? await withTimeout(voice, (this.cfg.files ?? FILES_DEFAULTS).waitMs) : null;
 
     const rendered = renderIncoming(inbound.patched, {
@@ -1110,7 +1170,8 @@ export class QQ2World implements World {
     // 仅群聊可能被压下。待判定的引用暂不进摘要，确认引用自己时再连同正文唤醒。
     const mode = arrivedAsleep ? 'sleep' : this.currentMode();
     const plan = planDelivery(mode, conv, { mention: mentionedSelf });
-    const deferredMode = !plan.deliver && replyLookup ? mode : undefined;
+    // 按条数时先计入正文。若异步查明引用了自己，点名会带上仍在等待的整批。
+    const deferredMode = !plan.deliver && !plan.count && replyLookup ? mode : undefined;
     const recalled = this.isRecalled(conv, msg.message_id);
     const wakeState: WakeState = {
       mentioned: conv.kind === 'group' && mentionedSelf && !recalled,
@@ -1132,6 +1193,7 @@ export class QQ2World implements World {
       senderKey,
       meta: {
         ...messageRef,
+        ...(plan.count ? { receivedAtMs } : {}),
         user_id: msg.user_id,
         sender_name: displayName,
       },
@@ -1141,6 +1203,7 @@ export class QQ2World implements World {
       msgEvent,
       wakeState.archiveOnly || deferredMode ? { deliver: false } : { trigger },
     );
+    if (plan.count) wakeState.countWindow = this.countBatches?.pending(conv.id);
     this.knownMessages.set(String(msg.message_id), { conv, ts: env.ts, senderId: String(msg.user_id) });
 
     // 引用回复指向的消息不在索引里或作者未知:不阻塞当前消息链，异步查询原文与原作者。
@@ -1166,13 +1229,14 @@ export class QQ2World implements World {
       if (deferredMode || (replyLookup && conv.kind === 'group' && !wakeState.mentioned && current !== 'batch')) {
         await replyGate;
       }
-      const archiveOnly = wakeState.archiveOnly || wakeState.digestWindow?.discarded || this.isRecalled(conv, msg.message_id);
+      const archiveOnly = wakeState.archiveOnly || wakeState.digestWindow?.discarded
+        || wakeState.countWindow?.discarded || this.isRecalled(conv, msg.message_id);
       const mention = !archiveOnly && wakeState.mentioned;
       return host.pushEvent({
         ...event,
         ts: nowIso(this.timezone),
         source: EVENT_SOURCE,
-        meta: { ...event.meta, conv, ...(mention ? { [MENTION_META_KEY]: true } : {}) },
+        meta: { ...event.meta, conv, ofMessageId: msg.message_id, ...(mention ? { [MENTION_META_KEY]: true } : {}) },
       }, archiveOnly ? { deliver: false } : mention ? { trigger: 'flush' } : undefined);
     };
 
@@ -1288,6 +1352,7 @@ export class QQ2World implements World {
   private async prepareInboundFiles(
     msg: OneBotGroupMessage,
     conv: Conv,
+    deferMedia: boolean,
   ): Promise<{ patched: OneBotGroupMessage; deferredFiles: string[] }> {
     const files = this.files;
     const config = this.cfg.files ?? FILES_DEFAULTS;
@@ -1300,7 +1365,7 @@ export class QQ2World implements World {
     const patched = await Promise.all(
       segments.map(async (seg): Promise<Segment> => {
         if (seg.type !== 'file') return seg;
-        const text = await this.inlineFile(files, conv, seg, deferredFiles, config.waitMs);
+        const text = await this.inlineFile(files, conv, seg, deferredFiles, deferMedia ? 0 : config.waitMs);
         return { type: 'text', data: { text } };
       }),
     );
@@ -1333,7 +1398,7 @@ export class QQ2World implements World {
         isPrivate: conv.kind !== 'group',
       },
     });
-    const got = await withTimeout(files.resolve(id), waitMs);
+    const got = waitMs > 0 ? await withTimeout(files.resolve(id), waitMs) : null;
     if (got) return got.rendered;
     deferred.push(id);
     const size = Number.isFinite(sizeNum) && sizeNum >= 0 ? formatBytes(sizeNum) : '大小未知';
@@ -1402,9 +1467,9 @@ export class QQ2World implements World {
         ctx.wakeState.mentioned = true;
         ctx.wakeState.archiveOnly = false;
         ctx.wakeState.digestWindow = undefined;
-        // 仅当原消息此前确实被模式压下（睡眠/压缩）且确认引用了 bot 自己，
-        // 才在立即投递中补带原消息正文与附件；私聊/攒批不重复正文。
-        const includeTriggering = ctx.deferredMode !== undefined;
+        // 仅当正文未投递且不会随本次点名投出时，才补带正文和附件。
+        const includeTriggering = ctx.deferredMode !== undefined || !!ctx.wakeState.countWindow?.discarded;
+        ctx.wakeState.countWindow = undefined;
         const baseText = ctx.isUncaptured
           ? res.ok
             ? `[系统] #${ctx.ofMessageId} 引用的消息不在你的记录里(未被捕获);查到的原文是 ${res.name}${res.uid !== undefined ? `(${res.uid})` : ''}: ${res.body}`
@@ -1429,7 +1494,7 @@ export class QQ2World implements World {
       // 未命中唤醒（引用他人 / 查询失败 / 原消息在查询期间已被撤回）：
       // 1) 若原消息已撤回或源自睡眠模式，锁定本条及迟到补发仅落库，不因期间切到攒批而漏投；
       // 2) 若原消息源自压缩模式且未撤回，按当前模式补进摘要或随已切出的攒批结算，绝不误删撤回通知。
-      if (recalled) {
+      if (recalled || ctx.wakeState.countWindow?.discarded) {
         ctx.wakeState.archiveOnly = true;
       } else if (ctx.deferredMode === 'digest') {
         const nowMode = this.currentMode();
@@ -1456,7 +1521,7 @@ export class QQ2World implements World {
           ts: nowIso(this.timezone),
           source: EVENT_SOURCE,
           text: baseText,
-          meta: { conv: ctx.conv, message_id: ctx.rid },
+          meta: { conv: ctx.conv, message_id: ctx.rid, ofMessageId: ctx.ofMessageId },
         }, ctx.wakeState.archiveOnly ? { deliver: false } : undefined);
       } catch (e) {
         host.log.warn('事件投递失败', { err: String(e) });
@@ -1470,7 +1535,10 @@ export class QQ2World implements World {
     const userId = String(ev.user_id ?? '');
     const name = this.nameByUserId.get(userId) ?? userId;
     const mid = String(ev.message_id ?? '');
-    if (mid) this.markRecalled(conv, mid);
+    if (mid) {
+      this.markRecalled(conv, mid);
+      this.countBatches?.recall(gid, mid);
+    }
     const t = shortTime(this.timezone);
     const tail = this.knownMessages.has(mid) ? `一条消息(#${mid})` : '一条消息';
     host.pushEvent({
@@ -1722,7 +1790,8 @@ export class QQ2World implements World {
       setSendingDraft: (sending) => { this.sendingDraft = sending; },
       getLastSendReceipt: () => this.lastSendReceipt,
       setLastSendReceipt: (receipt) => { this.lastSendReceipt = receipt; },
-      setMode: (mode) => this.setMode(mode),
+      setMode: (mode, count) => this.setMode(mode, count),
+      currentCount: () => this.currentCount(),
       currentDigestMinutes: () => this.currentDigestMinutes(),
       setDigestMinutes: (minutes) => this.setDigestMinutes(minutes),
       targetDesc: (target) => this.targetDesc(target),
