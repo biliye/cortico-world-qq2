@@ -107,6 +107,7 @@ type PushedEvent = Parameters<WorldHost['pushEvent']>[0];
 type PushFollowUp = ForwardFollowUpPush;
 
 interface WakeState {
+  watchValid: () => boolean;
   mentioned: boolean;
   archiveOnly: boolean;
   digestWindow?: { discarded: boolean };
@@ -119,6 +120,7 @@ interface WakeState {
  * 被压下来的那些事件」—— 她自己发出去的回录(显式 deliver:false)不该进来。
  */
 export interface ModeAwareHooks {
+  captureWatch?: (group: number) => () => boolean;
   onCount?: (event: PushedEvent, stored: EventEnvelope, group: number) => void;
   beforeWake?: (group: number) => Promise<void>;
   onAccumulate?: (event: PushedEvent, conv: NonNullable<ReturnType<typeof convOf>>) => void;
@@ -148,15 +150,17 @@ export function modeAwareHost(real: WorldHost, modeOf: () => QQMode, hooks: Mode
             mention: event.meta?.[MENTION_META_KEY] === true,
           });
           if (mode === 'count' && conv?.kind === 'group') {
+            const valid = hooks.captureWatch?.(conv.id) ?? (() => true);
             if (plan.count) {
               return target.pushEvent(event, { deliver: false }).then(stored => {
-                hooks.onCount?.(event, stored, conv.id);
+                if (valid()) hooks.onCount?.(event, stored, conv.id);
                 return stored;
               });
             }
             // 同群原文搭车，点名本身只触发一次 flush。
             if (hooks.beforeWake) {
-              return hooks.beforeWake(conv.id).then(() => target.pushEvent(event, { trigger: 'flush' }));
+              return hooks.beforeWake(conv.id).then(() =>
+                target.pushEvent(event, valid() ? { trigger: 'flush' } : { deliver: false }));
             }
           }
           if (!plan.deliver) {
@@ -281,6 +285,8 @@ export class QQ2World implements World {
 
   /** 监听集合(可web端热改) */
   private watchedGroups: Set<number>;
+  // 同一群移除再加回也属于新监听。旧请求不能借用新监听的投递权限。
+  private readonly groupWatches = new Map<number, symbol>();
   private watchedPrivates: Set<number>;
 
   /**
@@ -628,7 +634,12 @@ export class QQ2World implements World {
     const newGroups = new Set(groups.filter((g) => Number.isFinite(g)));
     const newPrivates = new Set(privates.filter((p) => Number.isFinite(p)));
 
-    for (const id of oldGroups) if (!newGroups.has(id)) this.countBatches?.discard(id);
+    for (const id of oldGroups) {
+      if (newGroups.has(id)) continue;
+      this.groupWatches.delete(id);
+      this.countBatches?.discard(id);
+    }
+    for (const id of newGroups) if (!oldGroups.has(id)) this.groupWatches.set(id, Symbol());
     this.watchedGroups = newGroups;
     this.watchedPrivates = newPrivates;
     this.cachedDynamicContext = undefined;
@@ -758,7 +769,9 @@ export class QQ2World implements World {
     // 其余 host 成员(store / log / modelFacts / drainPendingEvents…)也经包装透传。
     const batches = new CountBatches(host, this.timezone, () => this.currentCount(), () => this.currentMode() === 'count');
     this.countBatches = batches;
+    for (const id of this.watchedGroups) this.groupWatches.set(id, Symbol());
     this.host = modeAwareHost(host, () => this.currentMode(), {
+      captureWatch: group => this.captureWatch(group),
       onCount: (event, stored, group) => {
         if (this.countBatches !== batches || this.mode === 'sleep' || !this.watchedGroups.has(group)) return;
         if (event.type === 'qq.message' && this.isRecalled({ kind: 'group', id: group }, String(event.meta?.message_id))) return;
@@ -851,6 +864,7 @@ export class QQ2World implements World {
     // 下一次启动之后,而那时账本已经空了 —— 留着只会是噪音。
     this.clearDigestTimer();
     this.discardDigest();
+    this.groupWatches.clear();
     this.countBatches?.close(true);
     this.countBatches = undefined;
     await this.driver?.stop();
@@ -907,7 +921,7 @@ export class QQ2World implements World {
         // 私聊戳一戳：监听名单内的私聊对象戳过来也收
         if (ev.notice_type === 'notify' && ev.sub_type === 'poke' && ev.user_id !== undefined) {
           const uid = Number(ev.user_id);
-          if (this.watchedPrivates.has(uid)) this.handlePoke(ev, { kind: 'private', id: uid });
+          if (this.watchedPrivates.has(uid)) void this.handlePoke(ev, { kind: 'private', id: uid });
         }
         return;
       }
@@ -927,7 +941,16 @@ export class QQ2World implements World {
           this.handleEmojiLike(ev, gid);
           return;
         case 'notify':
-          if (ev.sub_type === 'poke') this.handlePoke(ev, { kind: 'group', id: gid });
+          if (ev.sub_type !== 'poke') return;
+          if (this.currentMode() === 'count') {
+            const conv = { kind: 'group', id: gid } as const;
+            const valid = this.captureWatch(gid);
+            this.enqueueConversation(conv, async () => {
+              if (valid()) await this.handlePoke(ev, conv);
+            });
+          } else {
+            void this.handlePoke(ev, { kind: 'group', id: gid });
+          }
           return;
         default:
           return;
@@ -944,10 +967,20 @@ export class QQ2World implements World {
     // 睡眠时收到的普通群消息不能因排队或下载期间切换模式而补投。
     const receivedAtMs = Date.now();
     const arrivedAsleep = conv.kind === 'group' && this.currentMode() === 'sleep';
+    const watchValid = conv.kind === 'group' ? this.captureWatch(conv.id) : () => true;
+    this.enqueueConversation(conv, () => this.handleMessage(msg, conv, arrivedAsleep, receivedAtMs, watchValid));
+  }
+
+  private captureWatch(group: number): () => boolean {
+    const watch = this.groupWatches.get(group);
+    return () => watch !== undefined && watch === this.groupWatches.get(group);
+  }
+
+  private enqueueConversation(conv: Conv, work: () => Promise<void>): void {
     const key = `${conv.kind}:${conv.id}`;
     const prev = this.convChains.get(key) ?? Promise.resolve();
     const next = prev
-      .then(() => this.handleMessage(msg, conv, arrivedAsleep, receivedAtMs))
+      .then(work)
       .catch((e) => {
         this.log.error('消息处理异常', { err: String(e), conv });
       });
@@ -957,7 +990,9 @@ export class QQ2World implements World {
     });
   }
 
-  private async handleMessage(msg: OneBotGroupMessage, conv: Conv, arrivedAsleep: boolean, receivedAtMs: number): Promise<void> {
+  private async handleMessage(
+    msg: OneBotGroupMessage, conv: Conv, arrivedAsleep: boolean, receivedAtMs: number, watchValid: () => boolean,
+  ): Promise<void> {
     const host = this.host!;
     const idn = this.driver?.identity;
     const selfId = this.resolveSelfId(msg);
@@ -1174,8 +1209,9 @@ export class QQ2World implements World {
     const deferredMode = !plan.deliver && !plan.count && replyLookup ? mode : undefined;
     const recalled = this.isRecalled(conv, msg.message_id);
     const wakeState: WakeState = {
+      watchValid,
       mentioned: conv.kind === 'group' && mentionedSelf && !recalled,
-      archiveOnly: recalled || (!plan.deliver && mode === 'sleep'),
+      archiveOnly: !watchValid() || recalled || (!plan.deliver && mode === 'sleep'),
       digestWindow: plan.accumulate ? (deferredMode ? this.pendingDigest : this.digestWindow) : undefined,
     };
     // 私聊照常合批;群里被@或引用回复她时立即投递
@@ -1229,7 +1265,7 @@ export class QQ2World implements World {
       if (deferredMode || (replyLookup && conv.kind === 'group' && !wakeState.mentioned && current !== 'batch')) {
         await replyGate;
       }
-      const archiveOnly = wakeState.archiveOnly || wakeState.digestWindow?.discarded
+      const archiveOnly = !watchValid() || wakeState.archiveOnly || wakeState.digestWindow?.discarded
         || wakeState.countWindow?.discarded || this.isRecalled(conv, msg.message_id);
       const mention = !archiveOnly && wakeState.mentioned;
       return host.pushEvent({
@@ -1462,7 +1498,8 @@ export class QQ2World implements World {
       }
       const recalled = this.isRecalled(ctx.conv, ctx.ofMessageId);
       const isSelfReply = res.ok && res.isSelf;
-      const wake = !recalled && (ctx.wakeState.mentioned || (isSelfReply && ctx.conv.kind === 'group'));
+      const valid = ctx.wakeState.watchValid();
+      const wake = valid && !recalled && (ctx.wakeState.mentioned || (isSelfReply && ctx.conv.kind === 'group'));
       if (wake) {
         ctx.wakeState.mentioned = true;
         ctx.wakeState.archiveOnly = false;
@@ -1494,7 +1531,7 @@ export class QQ2World implements World {
       // 未命中唤醒（引用他人 / 查询失败 / 原消息在查询期间已被撤回）：
       // 1) 若原消息已撤回或源自睡眠模式，锁定本条及迟到补发仅落库，不因期间切到攒批而漏投；
       // 2) 若原消息源自压缩模式且未撤回，按当前模式补进摘要或随已切出的攒批结算，绝不误删撤回通知。
-      if (recalled || ctx.wakeState.countWindow?.discarded) {
+      if (!valid || recalled || ctx.wakeState.countWindow?.discarded) {
         ctx.wakeState.archiveOnly = true;
       } else if (ctx.deferredMode === 'digest') {
         const nowMode = this.currentMode();
@@ -1599,7 +1636,7 @@ export class QQ2World implements World {
     return '戳了戳';
   }
 
-  private handlePoke(ev: OneBotEvent, conv: Conv): void {
+  private async handlePoke(ev: OneBotEvent, conv: Conv): Promise<void> {
     const host = this.host!;
     const idn = this.driver?.identity;
     const selfId = this.resolveSelfId(ev);
@@ -1618,7 +1655,7 @@ export class QQ2World implements World {
         : `${this.nameByUserId.get(targetId) ?? targetId}(${targetId})`;
     const action = this.extractPokeAction(ev.raw_info);
     const t = shortTime(this.timezone);
-    host.pushEvent({
+    await host.pushEvent({
       type: 'qq.poke',
       ts: nowIso(this.timezone),
       source: EVENT_SOURCE,

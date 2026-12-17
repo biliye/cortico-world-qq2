@@ -16,6 +16,8 @@ interface Batch {
 /** 原件已逐条入库。只保留正文与附件句柄，整批投递不再写入单个会话的历史。 */
 export class CountBatches {
   private readonly groups = new Map<number, Batch>();
+  private configTimer?: ReturnType<typeof setInterval>;
+  private observed?: QQCountConfig;
 
   constructor(
     private readonly host: WorldHost,
@@ -43,6 +45,29 @@ export class CountBatches {
       blobs: stored.blobs?.map(({ handle, fallbackText }) => ({ handle, fallbackText })),
     });
     this.check(group, batch);
+    this.watchSettings();
+  }
+
+  // 宿主热改只写共享对象，不提供变更回调。仅有积压时共用一个检查器，
+  // 阈值不变时保留各群原计时器，避免静默群一直等待旧截止时间。
+  private watchSettings(): void {
+    if (this.configTimer || !this.groups.size) return;
+    this.observed = { ...this.settings() };
+    this.configTimer = setInterval(() => {
+      if (!this.active()) return;
+      const current = this.settings();
+      if (this.observed?.count === current.count && this.observed.seconds === current.seconds) return;
+      this.refresh();
+    }, 100);
+  }
+
+  private remove(group: number, batch: Batch): void {
+    clearTimeout(batch.timer);
+    this.groups.delete(group);
+    if (!this.groups.size) {
+      clearInterval(this.configTimer);
+      this.configTimer = undefined;
+    }
   }
 
   pending(group: number): { discarded: boolean } | undefined {
@@ -58,6 +83,7 @@ export class CountBatches {
   }
 
   refresh(): void {
+    this.observed = { ...this.settings() };
     for (const [group, batch] of this.groups) this.check(group, batch);
   }
 
@@ -78,9 +104,8 @@ export class CountBatches {
   discard(group: number): void {
     const batch = this.groups.get(group);
     if (!batch) return;
-    clearTimeout(batch.timer);
     batch.state.discarded = true;
-    this.groups.delete(group);
+    this.remove(group, batch);
   }
 
   close(discard: boolean): void {
@@ -94,8 +119,7 @@ export class CountBatches {
     const batch = this.groups.get(group);
     if (!batch) return;
     // 在第一次 await 前摘掉整批，计时器、点名和下一条消息不会重复取走它。
-    this.groups.delete(group);
-    clearTimeout(batch.timer);
+    this.remove(group, batch);
     const blobs = batch.entries.flatMap(entry => entry.blobs ?? []);
     try {
       await this.host.pushEvent({

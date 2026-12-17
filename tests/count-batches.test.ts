@@ -54,6 +54,21 @@ describe('按条数计时', () => {
     expect(pushEvent).toHaveBeenCalledTimes(2);
   });
 
+  it('工具延长后控制台立即改回，静默群也按首条时间结算并清除检查器', () => {
+    const { add, settings, queue, pushEvent } = setup();
+    settings.seconds = 1;
+    add('一');
+    settings.seconds = 30;
+    queue.refresh();
+    settings.seconds = 1;
+    vi.advanceTimersByTime(1000);
+    expect(pushEvent).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    add('二');
+    queue.close(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('复用已入库的附件句柄，图片补发不占名额，投递后取消旧计时器', () => {
     const { add, settings, pushEvent } = setup();
     settings.count = 2;
