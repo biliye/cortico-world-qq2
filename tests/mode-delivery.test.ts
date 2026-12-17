@@ -8,7 +8,7 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PNG } from 'pngjs';
 import { LogBlobStore, withBlobLines } from 'cortico/core/blobs.ts';
 import { Core } from 'cortico/core/core.ts';
@@ -272,6 +272,35 @@ describe('按条数投递', () => {
       }
     } finally {
       mock.releaseGetMsg();
+    }
+  });
+
+  it('控制台切睡眠后引用补查先于定时检查返回，只投一次新问题，不带普通前文', async () => {
+    // 只暂停周期检查，保留 WebSocket 和超时，稳定覆盖两次检查之间的回包。
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      mod.setMode('count');
+      mock.setMockMsg(995, { sender: { user_id: SELF }, message: '旧回答' });
+      mock.holdGetMsg = true;
+      say('普通前文');
+      mock.emitGroupMessage({ user_id: 111, segments: [
+        { type: 'reply', data: { id: '995' } },
+        { type: 'text', data: { text: '刚发的新问题' } },
+      ] });
+      await waitUntil(() => host.messageCount() === 2);
+      liveConfig.mode = 'sleep';
+      mock.releaseGetMsg();
+      await waitUntil(() => host.pushed.some(p => p.event.type === 'qq.reply.uncaptured'));
+      mod.setMode('batch');
+      const delivered = host.pushed.filter(p => p.opts?.deliver !== false);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0].event.type).toBe('qq.reply.uncaptured');
+      expect(delivered[0].opts).toEqual({ trigger: 'flush' });
+      expect(delivered[0].event.text.match(/刚发的新问题/g) ?? []).toHaveLength(1);
+      expect(delivered[0].event.text).not.toContain('普通前文');
+    } finally {
+      mock.releaseGetMsg();
+      vi.useRealTimers();
     }
   });
 

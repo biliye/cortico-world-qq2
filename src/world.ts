@@ -1504,7 +1504,8 @@ export class QQ2World implements World {
         ctx.wakeState.mentioned = true;
         ctx.wakeState.archiveOnly = false;
         ctx.wakeState.digestWindow = undefined;
-        // 仅当正文未投递且不会随本次点名投出时，才补带正文和附件。
+        // 补查可能先于下一次热配置检查返回。先结算或丢弃旧批次，再判断是否需要补带新问题。
+        if (ctx.wakeState.countWindow) this.currentMode();
         const includeTriggering = ctx.deferredMode !== undefined || !!ctx.wakeState.countWindow?.discarded;
         ctx.wakeState.countWindow = undefined;
         const baseText = ctx.isUncaptured
