@@ -1,6 +1,6 @@
 import type { ConfigGroup } from 'cortico/core/types.ts';
 import type { VisionConfig } from './onebot/vision.ts';
-import { DEFAULT_MODE, type QQMode } from './modes.ts';
+import { DEFAULT_MODE, QQ_MODES, type QQMode } from './modes.ts';
 
 /** 关闭的 roster 条目仍持久化并显示,仅从监听集合中排除。 */
 export interface QQRosterEntry {
@@ -133,6 +133,18 @@ export const ASR_DEFAULTS: QQAsrConfig = {
   timeoutMs: 60_000,
 };
 
+export interface QQCountConfig {
+  count: number;
+  seconds: number;
+}
+
+export const COUNT_DEFAULTS: QQCountConfig = { count: 5, seconds: 30 };
+export const COUNT_MAX = { count: 100, seconds: 3600 };
+
+export function validCountValue(value: unknown, key: keyof QQCountConfig): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= COUNT_MAX[key];
+}
+
 export const QQ_DEFAULTS = {
   enabled: false,
   /** NapCat 正向 WS 地址 */
@@ -142,6 +154,7 @@ export const QQ_DEFAULTS = {
   token: '',
   /** 群聊投递模式;她可以用 qq2_mode 改,改了就写回这里,重启后仍是这个值。 */
   mode: DEFAULT_MODE,
+  count: { ...COUNT_DEFAULTS },
   /** 压缩挡的窗口长度(分钟);她能在 qq2_mode 里带 minutes 改,控制台也能改。 */
   digest: { minutes: DIGEST_DEFAULTS.minutes },
 } as const;
@@ -156,7 +169,7 @@ export const QQ_SECRETS = { vision: 'OPENROUTER_API_KEY' } as const;
  * 本 World 声明的可调项。只声明**World 自己**的参数:连接与监听名单有
  * 专用面板(要卡片式增删、要重启),这里放的是自带视觉的行为旋钮。
  *
- * 模式不在这里:他说「她自己切」(工具 `qq2_mode`),控制台只把当前值当徽标显示。
+ * 群聊模式单列在 QQ_MODE_CONFIG_GROUP。
  */
 export const QQ_CONFIG_GROUP: ConfigGroup = {
   id: 'world:qq2',
@@ -400,6 +413,7 @@ export interface QQConfigSection {
   token: string;
   /** 群聊投递模式(她切,写回这里) */
   mode: QQMode;
+  count: QQCountConfig;
   /** 压缩挡的窗口长度;她与控制台都能改,下一个窗口生效 */
   digest: QQDigestConfig;
   /** 发送前的自动拆句;按引用读,改了即时生效 */
@@ -429,9 +443,19 @@ export const QQ_MODE_CONFIG_GROUP: ConfigGroup = {
       'worlds.qq2.mode': {
         type: 'string',
         title: '群聊模式',
-        enum: ['batch', 'digest', 'sleep'],
+        enum: [...QQ_MODES],
         'x-hot': true,
-        description: 'batch=攒批（短合批，被@、引用回复她或戳她立刻唤醒）；digest=压缩（按周期折成摘要）；sleep=睡眠（仅记录，被@、引用回复她或戳她仍唤醒）。',
+        description: 'batch=攒批（短合批，被@、引用回复她或戳她立刻唤醒）；count=按条数（各群单独投递原文）；digest=压缩（按周期折成摘要）；sleep=睡眠（仅记录，被@、引用回复她或戳她仍唤醒）。',
+      },
+      'worlds.qq2.count.count': {
+        type: 'integer', title: '按条数 · 每批消息数', minimum: 1, maximum: COUNT_MAX.count,
+        'x-suffix': '条', 'x-hot': true,
+        description: '每群独立计数，默认 5 条。转写、图片补发和通知不计数。',
+      },
+      'worlds.qq2.count.seconds': {
+        type: 'integer', title: '按条数 · 最长等待', minimum: 1, maximum: COUNT_MAX.seconds,
+        'x-suffix': '秒', 'x-hot': true,
+        description: '从每批首条消息起算，默认 30 秒。新消息不延长等待。条数或时间先到就投。',
       },
       'worlds.qq2.digest.minutes': {
         type: 'integer',

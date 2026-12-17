@@ -1,7 +1,7 @@
 import { describeTools, type WorldDefinition } from 'cortico/world.ts';
 import { join } from 'node:path';
 import { type QQConfigSection, QQ_DEFAULTS, QQ_SECRETS } from './config.ts';
-import { IMAGES_DEFAULTS, SPLIT_DEFAULTS, VOICE_DEFAULTS, FILES_DEFAULTS, ASR_DEFAULTS, DIGEST_DEFAULTS } from './config.ts';
+import { IMAGES_DEFAULTS, SPLIT_DEFAULTS, VOICE_DEFAULTS, FILES_DEFAULTS, ASR_DEFAULTS, COUNT_DEFAULTS, DIGEST_DEFAULTS } from './config.ts';
 import { QQ2World, QQ2_TOOL_DECLS, enabledRosterIds } from './world.ts';
 import { normalizeQQMode } from './modes.ts';
 import { synthesize, saySettingsOf, type SayResult } from './voice.ts';
@@ -30,6 +30,7 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
     voice: { ...VOICE_DEFAULTS },
     files: { ...FILES_DEFAULTS },
     asr: { ...ASR_DEFAULTS },
+    count: { ...COUNT_DEFAULTS },
     digest: { ...DIGEST_DEFAULTS },
   }),
   create: (ctx) => {
@@ -107,7 +108,7 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         },
         // 模式写回 worlds.qq2.mode:她切换后重启仍在同一模式(睡眠被一次重启悄悄
         // 解除是最糟的失败方式)。要「重启回到默认」就把这个回调去掉。
-        setMode: (mode) => ctx.persist({ mode }),
+        setMode: (mode, count) => ctx.persist(count ? { mode, count } : { mode }),
         // 压缩周期也写回:她调过的分钟数重启后仍然算数(与 mode 同一个理由)。
         setDigestMinutes: (minutes) => ctx.persist({ digest: { minutes } }),
         gate: {
@@ -143,8 +144,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
   describe: {
     tools: describeTools(QQ2_TOOL_DECLS, {
       qq2_mode: {
-        zh: '选群聊消息怎么到你手上:攒批(默认)、压缩、睡眠三档;压缩还能顺手改窗口分钟数。写回配置,重启仍在这一档。',
-        en: 'Chooses how group-chat messages reach you — batch (default), digest or sleep; for digest also sets the window in minutes. Written back to config and kept across a restart.',
+        zh: '选群聊消息怎么到你手上:攒批（默认）、按条数、压缩或睡眠。可调每批条数、最长等待秒数和压缩周期。写回配置,重启仍在这一档。',
+        en: 'Chooses how group-chat messages reach you — batch (default), count (messages and maximum wait in seconds), digest (minutes) or sleep. Written back to config and kept across a restart.',
       },
       qq2_draft: {
         zh: '暂存一条 QQ 消息或一个文件。确认后才发送，未确认的草稿在本轮结束时作废。',
@@ -197,6 +198,13 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         description: {
           zh: '监听的群或私聊里来了消息;群里被@或引用回复你时立即投递。',
           en: 'A message in a watched group or private chat; delivered at once when the bot is mentioned or quoted in a group.',
+        },
+      },
+      {
+        type: 'qq.count',
+        description: {
+          zh: '按条数模式下同一群的一批原文，条数或等待时间先到即投，点名时随同投递。',
+          en: 'Full group messages delivered together at the count or time limit, or alongside a direct wake-up.',
         },
       },
       {

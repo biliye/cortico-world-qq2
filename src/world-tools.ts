@@ -3,7 +3,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { BlobInput, Logger, ToolDef, ToolOutcome, WorldHost } from 'cortico/core/types.ts';
-import { VOICE_DEFAULTS, type QQVoiceConfig } from './config.ts';
+import { COUNT_MAX, validCountValue, type QQCountConfig, VOICE_DEFAULTS, type QQVoiceConfig } from './config.ts';
 import { extOf, formatBytes, type FileLibrary } from './files.ts';
 import { isGif } from './gif-preview.ts';
 import type { ImageLibrary } from './images.ts';
@@ -63,7 +63,8 @@ export interface WorldToolsContext {
   setSendingDraft: (sending: boolean) => void;
   getLastSendReceipt: () => string | null;
   setLastSendReceipt: (receipt: string | null) => void;
-  setMode: (mode: QQMode) => QQMode;
+  setMode: (mode: QQMode, count?: QQCountConfig) => QQMode;
+  currentCount: () => QQCountConfig;
   currentDigestMinutes: () => number;
   setDigestMinutes: (minutes: number) => number;
   targetDesc: (target: Conv) => string;
@@ -106,7 +107,7 @@ export function buildWorldTools(ctx: WorldToolsContext): ToolDef[] {
   return list;
 }
 
-/** 群聊模式开关（攒批 / 压缩 / 睡眠三档，兼容旧 focus）。 */
+/** 群聊模式开关（攒批 / 按条数 / 压缩 / 睡眠，兼容旧 focus）。 */
 function modeTool(ctx: WorldToolsContext): ToolDef {
   return {
     ...MODE_DECL,
@@ -114,6 +115,19 @@ function modeTool(ctx: WorldToolsContext): ToolDef {
       const rawMode = args.mode;
       const mode = normalizeQQMode(rawMode);
       if (!mode) return `[bad input] mode must be one of ${QQ_MODES.join(', ')}`;
+      const settings = ctx.currentCount();
+      for (const key of ['count', 'seconds'] as const) {
+        const value = args[key];
+        if (value === undefined) continue;
+        if (mode !== 'count') return '[bad input] count and seconds require mode="count"';
+        if (!validCountValue(value, key)) return `[bad input] ${key} must be an integer from 1 to ${COUNT_MAX[key]}`;
+        settings[key] = value;
+      }
+      if (mode === 'count') {
+        if (args.minutes !== undefined) return '[bad input] use seconds for count mode';
+        ctx.setMode(mode, settings);
+        return `[mode → 按条数(count)] 每群 ${settings.count} 条，首条起最多等 ${settings.seconds} 秒。${MODE_RECEIPT.count}`;
+      }
       const rawMinutes = args.minutes;
       if (rawMinutes !== undefined) {
         const n = Number(rawMinutes);
