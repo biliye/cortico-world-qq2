@@ -118,7 +118,7 @@ describe('同一份文件(sha256)', () => {
   });
 });
 
-it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果', async () => {
+it('辅助视觉也读分帧图，重复 GIF 复用原图哈希的识别结果', async () => {
   const gif = animatedGif();
   const chat = vi.fn(async (_messages: VLMMessage[]) => ({
     text: '测试识图',
@@ -136,7 +136,7 @@ it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果',
   const [image] = chat.mock.calls[0]![0][0]!.content;
   expect(image).toMatchObject({ type: 'image_url', image_url: { url: expect.stringMatching(/^data:image\/png;/) } });
   expect((await vision.getDisplayImage(first))?.preview?.pages).toHaveLength(1);
-  expect((await vision.getImageBytes(first))?.buffer).toEqual(new Uint8Array(gif));
+  expect(Buffer.from((await vision.getImageBytes(first))!.buffer)).toEqual(gif);
   const second = vision.registerImage('b');
   expect((await vision.precheckDup(second))?.meta.dup_of).toBe(first);
   expect(chat).toHaveBeenCalledTimes(1);
@@ -168,6 +168,11 @@ it('114 帧 GIF 三张图在一次请求中送达，重启追问保留帧号和�
   const id = vision.registerImage('a');
   await new Promise<void>(resolve => vision.startPassive(id, () => resolve()));
   expect(chat).toHaveBeenCalledTimes(1);
+  await vision.ask(id, '方向？');
+  expect(chat.mock.calls[1]![0].slice(1)).toEqual([
+    { role: 'assistant', content: '白条移动' },
+    { role: 'user', content: '方向？' },
+  ]);
   const restored = create();
   await restored.ask(id, '怎么移动的？');
   const world = new QQ2World({ wsUrl: 'ws://127.0.0.1:1', groups: [], privates: [], token: '', dataDir: dir }, { vision: restored });
@@ -184,7 +189,7 @@ it('114 帧 GIF 三张图在一次请求中送达，重启追问保留帧号和�
   });
   expect(bytes[3]).toEqual(gif);
   const urls = bytes.slice(0, 3).map(b => 'data:image/png;base64,' + b.toString('base64'));
-  expect(chat).toHaveBeenCalledTimes(2);
+  expect(chat).toHaveBeenCalledTimes(3);
   for (const [messages] of chat.mock.calls) {
     expect(messages[0]!.content).toEqual([
       ...urls.map(url => ({ type: 'image_url', image_url: { url } })),
@@ -192,6 +197,55 @@ it('114 帧 GIF 三张图在一次请求中送达，重启追问保留帧号和�
     ]);
   }
   expect(await tool.handler({ image_id: id, original: true }, ctx)).toMatchObject({ blobs: [{ mime: 'image/gif' }] });
+});
+
+it('原件丢失后拒绝把旧预览配上不同的 GIF，原地址恢复后可重试', async () => {
+  const table = { a: movingGif() };
+  const create = () => new VisionService({
+    dataDir: dir, timezone: 'Asia/Shanghai', cfg: VISION_DEFAULTS,
+    vlm: { chat: async () => {
+      throw new Error('模拟识别失败');
+    } },
+    fetchImpl: fakeFetch(table),
+  });
+  const first = create();
+  const id = first.registerImage('a');
+  await new Promise<void>(resolve => first.startPassive(id, () => resolve()));
+  const path = join(dir, 'vision', id + '.gif');
+  writeFileSync(path, animatedGif());
+  await expect(first.getDisplayImage(id)).rejects.toThrow('本地文件与原件不符');
+  rmSync(path);
+  table.a = animatedGif();
+  const restored = create();
+  await expect(restored.getDisplayImage(id)).rejects.toThrow('与原件不符');
+  expect(existsSync(path)).toBe(false);
+  table.a = movingGif();
+  expect((await restored.getDisplayImage(id))?.preview?.count).toBe(114);
+  expect(readFileSync(path)).toEqual(table.a);
+});
+
+it('追问失败不写入会话，裁剪旧问答仍保留首轮三页预览', async () => {
+  const chat = vi.fn(async (_messages: VLMMessage[]) => ({
+    text: '回答',
+    usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 },
+  }));
+  const vision = new VisionService({
+    dataDir: dir, timezone: 'Asia/Shanghai', cfg: { ...VISION_DEFAULTS, sessionMaxMessages: 4 },
+    vlm: { chat }, fetchImpl: fakeFetch({ a: movingGif() }),
+  });
+  const id = vision.registerImage('a');
+  await vision.ask(id, '首问');
+  chat.mockRejectedValueOnce(new Error('识别超时'));
+  await expect(vision.ask(id, '失败')).rejects.toThrow('识别超时');
+  await vision.ask(id, '追问');
+  await vision.ask(id, '末问');
+  const first = chat.mock.calls[0]![0][0]!;
+  expect(first.content).toHaveLength(4);
+  for (const [index, prompt] of [[2, '追问'], [3, '末问']] as const) {
+    expect(chat.mock.calls[index]![0]).toEqual([
+      first, { role: 'assistant', content: '回答' }, { role: 'user', content: prompt },
+    ]);
+  }
 });
 
 it('GIF 主动看图、被动识别和重启后追问均说明时间顺序，旧描述不再遮住新预览', async () => {
@@ -219,7 +273,7 @@ it('GIF 主动看图、被动识别和重启后追问均说明时间顺序，旧
   const legacy = create();
   expect(await legacy.precheckDup(legacy.registerImage('a'))).toBeNull();
   await legacy.ask(id, '怎么动的？');
-  expect(chat.mock.calls[2]![0]).toHaveLength(2); // 仅本次图文问题和回答
+  expect(chat.mock.calls[2]![0]).toHaveLength(1); // 只发本次图文问题
   const active = create();
   await active.ask(active.registerImage('a'), '发生了什么？');
   expect(chat).toHaveBeenCalledTimes(4);

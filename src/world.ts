@@ -1182,8 +1182,7 @@ export class QQ2World implements World {
         if (got) {
           blobs.push(...imageAttachments(collected[i].id, got.buffer, got.mime, got.preview));
           if (got.preview) {
-            const orig = await this.vision.getImageBytes(collected[i].id).catch(() => null);
-            if (orig) blobs.push(gifOriginalAttachment(collected[i].id, orig.buffer, this.vision.filename(collected[i].id)));
+            blobs.push(gifOriginalAttachment(collected[i].id, got.buffer, this.vision.filename(collected[i].id)));
           }
         }
       }
@@ -1291,13 +1290,12 @@ export class QQ2World implements World {
                 ? visionText
                 : withNote(visionText, attachOffNote(img.id));
             const display = attach ? this.vision!.getDisplayImage(img.id).catch(() => null) : Promise.resolve(null);
-            void display.then(async (got) => {
+            void display.then((got) => {
               const eventBlobs: BlobInput[] = [];
               if (got) {
                 eventBlobs.push(...imageAttachments(img.id, got.buffer, got.mime, got.preview));
                 if (got.preview) {
-                  const orig = await this.vision!.getImageBytes(img.id).catch(() => null);
-                  if (orig) eventBlobs.push(gifOriginalAttachment(img.id, orig.buffer, this.vision!.filename(img.id)));
+                  eventBlobs.push(gifOriginalAttachment(img.id, got.buffer, this.vision!.filename(img.id)));
                 }
               }
               return pushFollowUp({

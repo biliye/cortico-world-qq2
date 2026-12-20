@@ -655,14 +655,13 @@ async function getImageViaVision(
     const got = original ? await vision.getImageBytes(id) : await vision.getDisplayImage(id);
     if (!got) return imageNotFound(id);
     const preview = 'preview' in got ? got.preview : undefined;
-    const orig = preview ? await vision.getImageBytes(id).catch(() => null) : null;
     return attachImage(
       id,
       got.buffer,
       got.mime,
       undefined,
       preview,
-      orig ? { bytes: orig.buffer, name: vision.filename(id) } : undefined,
+      preview ? { bytes: got.buffer, name: vision.filename(id) } : undefined,
     );
   } catch (e) {
     return `[取回失败] ${e instanceof Error ? e.message : String(e)}`;

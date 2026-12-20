@@ -62,6 +62,25 @@ it('局部透明帧合成后再选，恢复前一画面和清背景都生效', (
   expect(tiles(gif, 8, 1, 0)).toEqual(Array(16).fill(palette[1]));
 });
 
+it('没有控制块的下一帧不继承透明色和恢复操作，局部更新保留正确底图', () => {
+  const gif = animation(8, w => {
+    w.addFrame(0, 0, 8, 8, Array(64).fill(1), { transparent: 2, disposal: 3, delay: 20 });
+    w.addFrame(0, 0, 8, 8, Array(64).fill(2));
+    w.addFrame(7, 7, 1, 1, [3], { delay: 1 });
+  });
+  expect(tiles(gif)).toEqual([palette[1], palette[2], palette[2]]);
+});
+
+it('缺省延时不继承上一帧的长停留，保留本段实际停留较久的画面', () => {
+  const gif = animation(8, w => {
+    for (let i = 0; i < 30; i++) {
+      w.addFrame(0, 0, 8, 8, Array(64).fill(i === 1 ? 1 : i === 2 ? 2 : 0),
+        { delay: i === 0 ? 50 : i === 2 ? 10 : 0 });
+    }
+  });
+  expect(tiles(gif)[1]).toBe(palette[2]);
+});
+
 it('全帧解码超过预算时仍能跨独立帧取到结尾', () => {
   const gif = animation(512, w => {
     const pixels = Array(512 * 512).fill(1);

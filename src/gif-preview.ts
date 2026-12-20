@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { GifReader } from 'omggif';
 import { PNG } from 'pngjs';
 
-export const GIF_PREVIEW_VERSION = 4;
+export const GIF_PREVIEW_VERSION = 5;
 const TILE_LIMIT = 240;
 const GUTTER = 3;
 // Bound the work from unsolicited files independently of the download limit.
@@ -19,6 +19,20 @@ export function isGif(bytes: Uint8Array): boolean {
 }
 
 type Frame = ReturnType<GifReader['frameInfo']>;
+
+// omggif 1.0.10 retains the last graphic control extension across images.
+// Walk only the extension blocks between images, skipping comments and app
+// data by length so their contents cannot be mistaken for a control block.
+function hasFrameControl(bytes: Uint8Array, start: number, end: number): boolean {
+  let pos = start;
+  while (pos < end && bytes[pos] === 0x21) {
+    if (bytes[pos + 1] === 0xf9) return true;
+    pos += 2;
+    while (pos < end && bytes[pos]) pos += 1 + bytes[pos];
+    pos++;
+  }
+  return false;
+}
 
 function fillRect(canvas: Buffer, width: number, rect: Pick<Frame, 'x' | 'y' | 'width' | 'height'>, color: Buffer): void {
   for (let y = rect.y; y < rect.y + rect.height; y++) {
@@ -128,11 +142,19 @@ function renderGifPreview(bytes: Uint8Array): GifPreview | undefined {
   const count = gif.numFrames();
   if (!count || count > MAX_FRAMES || !canvasPixels || canvasPixels > MAX_CANVAS_PIXELS) return undefined;
   const frames = Array.from({ length: count }, (_, index) => gif.frameInfo(index));
+  let previousEnd = 0;
   for (const frame of frames) {
     const { x, y, width: w, height: h, data_offset: offset, data_length: length } = frame;
     const codeSize = bytes[offset];
     if (!w || !h || x + w > width || y + h > height || offset + length > bytes.length
       || codeSize === undefined || codeSize < 2 || codeSize > 8) return undefined;
+    if (previousEnd && !hasFrameControl(bytes, previousEnd, offset)) {
+      // frameInfo returns the same object used by decodeAndBlitFrameRGBA.
+      frame.transparent_index = null;
+      frame.disposal = 0;
+      frame.delay = 0;
+    }
+    previousEnd = offset + length;
   }
 
   // Thin out candidates only when necessary, never the dependencies needed
