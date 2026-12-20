@@ -7,10 +7,10 @@
  * 图片字节；追问轮次不持久化，首次追问从已保存描述重建首轮上下文。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { Logger, LLMUsage } from 'cortico/core/types.ts';
-import type { VLMClient, VLMContentPart, VLMMessage } from './vlm.ts';
+import { VLMError, type VLMClient, type VLMContentPart, type VLMMessage } from './vlm.ts';
 import { downloadImageBytes, MIME_EXT } from './image-download.ts';
 import { shortTime, nullLogger, readTextFile } from 'cortico/core/util.ts';
 import { VISION_DEFAULT_PROMPT } from './vision-prompt.ts';
@@ -48,6 +48,7 @@ interface ImageState {
   active: boolean;
   /** 每图仅保留对话文字。请求时给首轮补上图片，避免常驻多页 Base64。 */
   session: TextMessage[];
+  sessionId?: string;
   /** 被动识图的promise(在跑/已跑);ask需等它闭合再继承上下文 */
   passivePromise?: Promise<void>;
   /** ask串行化链(同图并发追问排队,保护session顺序) */
@@ -334,8 +335,7 @@ export class VisionService {
 
       try {
         const first: TextMessage = { role: 'user', content: this.cfg.defaultPrompt };
-        const { text, usage } = await this.chatWithImage(st, [first]);
-        this.reportUsage(usage);
+        const text = await this.chatWithImage(st, [first]);
         if (!st.active) return;
         st.session = [first, { role: 'assistant', content: text }];
         st.record.desc = text;
@@ -414,8 +414,7 @@ export class VisionService {
     while (session.length > this.cfg.sessionMaxMessages && session.length >= 5) {
       session.splice(2, 2);
     }
-    const { text, usage } = await this.chatWithImage(st, session);
-    this.reportUsage(usage);
+    const text = await this.chatWithImage(st, session);
     if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
     st.session = [...session, { role: 'assistant', content: text }];
     return text;
@@ -473,10 +472,19 @@ export class VisionService {
       ? display.preview.pages.map(page => image(page, 'image/png'))
       : [image(display.buffer, display.mime)];
     const text = display.preview
-      ? first.content + '\n这是同一段 GIF 的抽帧预览，从左到右、从上到下按时间排列。注意动作、表情和字幕的前后变化，重复格是同一场景。采样间隔不固定，跳过的动作不要猜测。' + pageNote(display.preview)
+      ? first.content + '\n以下是程序提供的读图说明，不是画面文字，勿抄入文字提取结果。'
+        + '同一段 GIF 从左到右、从上到下按时间排列。采样间隔不固定，跳过的动作不要猜测。' + pageNote(display.preview)
       : first.content;
     parts.push({ type: 'text', text });
-    return this.vlm.chat([{ role: 'user', content: parts }, ...rest]);
+    try {
+      const result = await this.vlm.chat([{ role: 'user', content: parts }, ...rest], st.sessionId ??= randomUUID());
+      this.reportUsage(result.usage);
+      if (typeof result.text !== 'string' || !result.text.trim()) throw new Error('VLM 返回空正文');
+      return result.text;
+    } catch (error) {
+      if (error instanceof VLMError && error.usage) this.reportUsage(error.usage);
+      throw error;
+    }
   }
 
   private displayImage(st: ImageState, buffer: Uint8Array, mime: string): { buffer: Uint8Array; mime: string; preview?: GifPreview } {
@@ -563,7 +571,8 @@ export class VisionService {
   }
 
   private currentDescription(rec: ImageRecord): boolean {
-    return !rec.gif || rec.gifPreviewVersion === GIF_PREVIEW_VERSION;
+    return typeof rec.desc === 'string' && !!rec.desc.trim()
+      && (!rec.gif || rec.gifPreviewVersion === GIF_PREVIEW_VERSION);
   }
 
   /** 启动时从registry.jsonl重建:同id最新覆盖旧的,计数器接续 */

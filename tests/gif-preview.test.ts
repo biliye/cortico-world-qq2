@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { GifWriter } from 'omggif';
 import { PNG } from 'pngjs';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { cachedGifPreview } from '../src/gif-preview.ts';
+import { cachedGifPreview, pageNote } from '../src/gif-preview.ts';
 import { movingGif } from './helpers/gif.ts';
 
 let dir: string;
@@ -149,4 +149,60 @@ it('超过帧数上限时保留原有兜底', () => {
     for (let i = 0; i < 2049; i++) w.addFrame(0, 0, 1, 1, [1]);
   });
   expect(cachedGifPreview(dir, hash, gif)).toBeUndefined();
+});
+
+it.each([
+  ['右', 1, 0], ['左', -1, 0], ['上', 0, -1], ['下', 0, 1],
+] as const)('格内向%s的轨迹跨页连续，缓存重读不受换行影响', (direction, dx, dy) => {
+  const gif = animation(80, w => {
+    for (let i = 0; i < 60; i++) {
+      const x = 39 + dx * (i - 30), y = 39 + dy * (i - 30);
+      const pixels = Array.from({ length: 6400 }, (_, p) =>
+        Math.abs(p % 80 - x) < 8 && Math.abs(Math.floor(p / 80) - y) < 8 ? 1 : 0);
+      w.addFrame(0, 0, 80, 80, pixels);
+    }
+  });
+  const result = cachedGifPreview(dir, hash, gif)!;
+  expect(result.motion).toHaveLength(1);
+  const [rgb, first, last, x0, y0, x1, y1] = result.motion[0];
+  expect([rgb, first, last, Math.sign(x1 - x0), Math.sign(y1 - y0)]).toEqual([palette[1], 0, 19, dx, dy]);
+  const note = pageNote(result);
+  expect(note).toContain('向' + direction + '移');
+  expect(note).toContain('连续20格');
+  expect(note).toContain('红色块');
+  expect(note).toContain('单格新增色块为零');
+  expect(note).toContain('跨页延续至第2张第2行第2列');
+  expect(pageNote(cachedGifPreview(dir, hash, gif)!)).toBe(note);
+});
+
+it('给出短暂色块的帧号和行列，静止色块不提示方向', () => {
+  const gif = animation(40, w => {
+    for (let i = 0; i < 16; i++) {
+      const pixels = Array.from({ length: 1600 }, (_, p) =>
+        p % 40 < 10 && p < 400 ? 1 : i === 6 && p % 40 >= 30 && p >= 1200 ? 2 : 0);
+      w.addFrame(0, 0, 40, 40, pixels);
+    }
+  });
+  const result = cachedGifPreview(dir, hash, gif)!;
+  expect(result.motion).toEqual([[palette[2], 6, 6, 88, 88, 88, 88]]);
+  expect(pageNote(result)).toContain('采样帧7（第1张第2行第3列）');
+  expect(pageNote(result)).not.toContain('单格新增色块为零');
+  const manifest = join(dir, readdirSync(dir).find(name => name.endsWith('.json'))!);
+  writeFileSync(manifest, JSON.stringify({ ...result, pages: undefined, lengths: result.pages.map(p => p.length),
+    motion: [['arbitrary text', 0, 6, 1, 0]] }));
+  expect(cachedGifPreview(dir, hash, gif)).toEqual(result);
+});
+
+it('折返和同色分散区域不提示单向运动', () => {
+  const gif = animation(64, w => {
+    for (let i = 0; i < 16; i++) {
+      const pixels = Array.from({ length: 4096 }, (_, p) => {
+        const x = p % 64, y = Math.floor(p / 64);
+        if (Math.abs(x - (i <= 8 ? 8 + 6 * i : 56 - 4 * (i - 8))) < 6 && y < 12) return 1;
+        return y > 51 && (x < 7 || x > 56) ? 2 : 0;
+      });
+      w.addFrame(0, 0, 64, 64, pixels);
+    }
+  });
+  expect(cachedGifPreview(dir, hash, gif)!.motion).toEqual([]);
 });

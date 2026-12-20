@@ -26,13 +26,13 @@ export interface VLMMessage {
  * 模型/baseUrl/maxTokens/thinking关闭等参数在构造时固定,chat只管对话。
  */
 export interface VLMClient {
-  chat(messages: VLMMessage[]): Promise<{ text: string; usage: LLMUsage }>;
+  chat(messages: VLMMessage[], sessionId?: string): Promise<{ text: string; usage: LLMUsage }>;
 }
 
 export class VLMError extends Error {
   status: number;
   body: string;
-  constructor(message: string, status: number, body: string) {
+  constructor(message: string, status: number, body: string, readonly usage?: LLMUsage) {
     super(message);
     this.name = 'VLMError';
     this.status = status;
@@ -47,17 +47,25 @@ interface VLMClientOptions {
   timeoutMs: number;
 }
 
-/** 纯函数:拼请求体(单测覆盖;reasoning固定关闭,多模态content数组原样透传) */
+function isOpenCode(baseUrl: string): boolean {
+  const url = URL.parse(baseUrl);
+  return url?.origin === 'https://opencode.ai';
+}
+
+/** OpenCode 这两个模型只传 reasoning.enabled=false 仍可能耗尽输出预算。 */
 export function buildVLMRequestBody(
   model: string,
   maxTokens: number,
   messages: VLMMessage[],
+  baseUrl = '',
 ): Record<string, unknown> {
+  const disableThinking = isOpenCode(baseUrl) && (model === 'deepseek-v4.1-flash' || model === 'hy4-flash');
   return {
     model,
     messages,
     max_tokens: maxTokens,
     reasoning: { enabled: false },
+    ...(disableThinking ? { thinking: { type: 'disabled' } } : {}),
   };
 }
 
@@ -89,8 +97,8 @@ export class OpenRouterVLMClient implements VLMClient {
     this.log = log;
   }
 
-  async chat(messages: VLMMessage[]): Promise<{ text: string; usage: LLMUsage }> {
-    const body = JSON.stringify(buildVLMRequestBody(this.cfg.model, this.cfg.maxTokens, messages));
+  async chat(messages: VLMMessage[], sessionId?: string): Promise<{ text: string; usage: LLMUsage }> {
+    const body = JSON.stringify(buildVLMRequestBody(this.cfg.model, this.cfg.maxTokens, messages, this.cfg.baseUrl));
     let lastErr: unknown;
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
       if (attempt > 0) {
@@ -106,6 +114,8 @@ export class OpenRouterVLMClient implements VLMClient {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${this.apiKey}`,
+            ...(sessionId && isOpenCode(this.cfg.baseUrl)
+              ? { 'User-Agent': 'cortico-world-qq2', 'x-opencode-session': sessionId } : {}),
           },
           body,
           signal: ac.signal,
@@ -121,12 +131,17 @@ export class OpenRouterVLMClient implements VLMClient {
           throw err;
         }
         const data = JSON.parse(text) as {
-          choices?: Array<{ message?: { content?: string | null } }>;
+          choices?: Array<{ finish_reason?: string; message?: { content?: string | null } }>;
           usage?: RawUsage;
         };
-        const raw = data.choices?.[0]?.message;
-        if (!raw) throw new VLMError('VLM响应缺choices[0].message', res.status, text.slice(0, 2000));
-        return { text: raw.content ?? '', usage: mapVLMUsage(data.usage) };
+        const choice = data.choices?.[0];
+        const content = choice?.message?.content;
+        const usage = mapVLMUsage(data.usage);
+        if (typeof content !== 'string' || !content.trim()) {
+          const reason = choice?.finish_reason === 'length' ? '（已达输出上限）' : '';
+          throw new VLMError('VLM 返回空正文' + reason, res.status, '', usage);
+        }
+        return { text: content, usage };
       } catch (e) {
         if (e instanceof VLMError && e.status !== 429 && e.status < 500) throw e;
         // 网络错误/超时/可重试的VLMError
