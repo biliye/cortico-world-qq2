@@ -1,7 +1,7 @@
 /**
  * 取图库(不含 VLM):下载、落盘、sha256 判同、清理。
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -152,6 +152,40 @@ it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果',
     ],
   });
   expect(original).toMatchObject({ blobs: [{ mime: 'image/gif' }] });
+});
+
+it('GIF 主动看图、被动识别和重启后追问均说明时间顺序，旧描述不再遮住新预览', async () => {
+  const chat = vi.fn(async (_messages: VLMMessage[]) => ({
+    text: '旧描述',
+    usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 },
+  }));
+  const create = () => new VisionService({
+    dataDir: dir, timezone: 'Asia/Shanghai', cfg: VISION_DEFAULTS, vlm: { chat },
+    fetchImpl: fakeFetch({ a: animatedGif() }),
+  });
+  const first = create();
+  const id = first.registerImage('a');
+  await new Promise<void>(done => first.startPassive(id, () => done()));
+  const restarted = create();
+  expect((await restarted.precheckDup(restarted.registerImage('a')))?.meta.dup_of).toBe(id);
+  await restarted.ask(id, '然后呢？');
+  const registry = join(dir, 'vision', 'registry.jsonl');
+  const lines = readFileSync(registry, 'utf8').trim().split('\n').map(line => {
+    const rec = JSON.parse(line);
+    delete rec.gifPreviewVersion;
+    return JSON.stringify(rec);
+  });
+  writeFileSync(registry, lines.join('\n') + '\n');
+  const legacy = create();
+  expect(await legacy.precheckDup(legacy.registerImage('a'))).toBeNull();
+  await legacy.ask(id, '怎么动的？');
+  expect(chat.mock.calls[2]![0]).toHaveLength(2); // 仅本次图文问题和回答
+  const active = create();
+  await active.ask(active.registerImage('a'), '发生了什么？');
+  expect(chat).toHaveBeenCalledTimes(4);
+  for (const [messages] of chat.mock.calls) {
+    expect(messages[0]!.content[1]).toMatchObject({ type: 'text', text: expect.stringContaining('按时间排列') });
+  }
 });
 
 describe('取不到的时候', () => {

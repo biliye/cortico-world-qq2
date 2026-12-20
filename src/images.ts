@@ -46,7 +46,7 @@ export interface PrecheckResult {
   /** 原图字节。失败时为 undefined。 */
   bytes?: Uint8Array;
   mime?: string;
-  /** 给 Coo 投递的 GIF 九宫图。 */
+  /** 给 Coo 投递的 GIF 分帧图。 */
   preview?: Buffer;
   /** 直接内联进消息正文的一句(带 IMG-N 与查重结论) */
   text: string;

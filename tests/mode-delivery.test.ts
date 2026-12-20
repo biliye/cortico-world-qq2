@@ -1859,7 +1859,7 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     expect(origBlob?.mime).toBe('application/octet-stream');
     expect(origBlob?.name).toBe('IMG-1.gif');
     expect(Buffer.from(origBlob!.bytes!)).toEqual(animatedGif());
-    expect(String(ev.text)).toContain('GIF 九宫图');
+    expect(String(ev.text)).toContain('GIF 分帧图');
     const png = PNG.sync.read(Buffer.from(blob!.bytes!));
     const gap = 3;
     expect([png.width, png.height]).toEqual([GIF_WIDTH * 3 + gap * 2, GIF_HEIGHT * 3 + gap * 2]);
@@ -2115,7 +2115,7 @@ describe('按编号取回旧图(真回路:真的从盘上读那份字节)', () =
   const call = (world: QQ2World, imageId: unknown) =>
     getImage(world).handler({ image_id: imageId }, {} as Parameters<ReturnType<typeof getImage>['handler']>[1]);
 
-  it('旧 GIF 只有原件，重启后离线补建九宫图', async () => {
+  it('旧 GIF 只有原件，重启后离线补建分帧图', async () => {
     mock.emitGroupMessage({
       user_id: 111,
       segments: [{ type: 'image', data: { url: imageServer.url('gif') } }],

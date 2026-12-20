@@ -1189,7 +1189,7 @@ export class QQ2World implements World {
       }
     } else if (this.images) {
       // 取图库里赶在时限内拿到的字节随这条消息一起落库:她因此有句柄,能存进自己的 blobs/。
-      // GIF 会同时附九宫图（给模型看）和原 GIF 二进制句柄（供 save_blob 保存或转发）。
+      // GIF 会同时附分帧图（给模型看）和原 GIF 二进制句柄（供 save_blob 保存或转发）。
       // 同一份文件已经见过、或这个群关掉了自动看图,就不挂字节。
       for (let i = 0; i < collected.length; i += 1) {
         const done = imageResults[i];

@@ -209,8 +209,8 @@ export const GET_IMAGE_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq2_get_image',
   description:
     'Bring back a QQ image by its IMG-N id, using the local copy when available. '
-    + 'For GIFs, returns both a nine-frame PNG preview (to inspect frames) and a binary log: handle for the original GIF '
-    + '(use that original handle with save_blob or qq2_draft; do not save the nine-frame PNG). '
+    + 'For GIFs, returns both a PNG preview (read frames left to right, top to bottom, at uneven intervals) and a binary log: handle for the original GIF '
+    + '(use that original handle with save_blob or qq2_draft; do not save the preview PNG). '
     + 'Set original=true to attach the original GIF directly as image/gif. '
     + 'If you want to keep an image, save_blob it: an attachment you do not save is out of reach again once this leaves your context.',
   tags: ['read'],

@@ -14,7 +14,7 @@ import type { VLMClient, VLMMessage } from './vlm.ts';
 import { downloadImageBytes, MIME_EXT } from './image-download.ts';
 import { shortTime, nullLogger, readTextFile } from 'cortico/core/util.ts';
 import { VISION_DEFAULT_PROMPT } from './vision-prompt.ts';
-import { cachedGifPreview, isGif } from '../gif-preview.ts';
+import { cachedGifPreview, GIF_PREVIEW_VERSION, isGif } from '../gif-preview.ts';
 
 /** 一张图的持久化记录(registry.jsonl一行) */
 interface ImageRecord {
@@ -28,6 +28,8 @@ interface ImageRecord {
   mime?: string;
   /** 原图是 GIF。 */
   gif?: boolean;
+  /** 生成描述时采用的 GIF 预览版本。 */
+  gifPreviewVersion?: number;
   /** 被动识图描述(成功后填) */
   desc?: string;
   /** 失败简短原因(下载/识别失败后填) */
@@ -46,6 +48,7 @@ interface ImageState {
   active: boolean;
   /** 图字节的data URL(下载后内存缓存;重启后惰性从文件重建) */
   dataUrl?: string;
+  gifPreview?: boolean;
   /** VLM session:[user([图,defaultPrompt]), assistant(desc), user(追问), assistant(答), ...] */
   session: VLMMessage[];
   /** 被动识图的promise(在跑/已跑);ask需等它闭合再继承上下文 */
@@ -213,7 +216,7 @@ export class VisionService {
     return { buffer, mime, ext: MIME_EXT[mime] ?? 'img' };
   }
 
-  /** 给主模型挂附件，GIF 优先使用已生成的九宫预览。 */
+  /** 给主模型挂附件，GIF 优先使用已生成的分帧预览。 */
   async getDisplayImage(id: string): Promise<{ buffer: Uint8Array; mime: string; preview?: true } | null> {
     const st = this.states.get(id);
     if (!st) return null;
@@ -332,9 +335,7 @@ export class VisionService {
 
       const dataUrl = await this.ensureDataUrl(st);
       if (!st.active) return;
-      const prompt = st.record.gif && dataUrl.startsWith('data:image/png;')
-        ? this.cfg.defaultPrompt + '\nThe image is a GIF preview with frames arranged left to right, top to bottom.'
-        : this.cfg.defaultPrompt;
+      const prompt = this.imagePrompt(st, this.cfg.defaultPrompt);
       st.session = [
         {
           role: 'user',
@@ -350,6 +351,7 @@ export class VisionService {
         if (!st.active) return;
         st.session.push({ role: 'assistant', content: text });
         st.record.desc = text;
+        if (st.record.gif) st.record.gifPreviewVersion = GIF_PREVIEW_VERSION;
         this.persist(st.record);
         this.hashIndex.set(st.record.hash!, st.record.id);
         emit(this.okText(st.record, text), this.metaOf(st.record, true));
@@ -396,6 +398,7 @@ export class VisionService {
     const dupRec = dupId ? this.states.get(dupId)?.record : undefined;
     if (dupId && dupId !== st.record.id && dupRec?.desc) {
       st.record.desc = dupRec.desc;
+      st.record.gifPreviewVersion = dupRec.gifPreviewVersion;
       st.record.dupOf = dupId;
       this.persist(st.record);
       return { done: true, ok: true };
@@ -403,6 +406,12 @@ export class VisionService {
     return { done: false };
   }
 
+
+  private imagePrompt(st: ImageState, prompt: string): string {
+    return st.gifPreview
+      ? prompt + '\n这是同一段 GIF 的抽帧预览，从左到右、从上到下按时间排列。注意动作、表情和字幕的前后变化，重复格是同一场景。采样间隔不固定，跳过的动作不要猜测。'
+      : prompt;
+  }
 
   private async doAsk(st: ImageState, prompt: string): Promise<string> {
     if (st.passivePromise) {
@@ -417,13 +426,13 @@ export class VisionService {
     if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
 
     if (st.session.length === 0) {
-      if (st.record.desc) {
+      if (st.record.desc && this.currentDescription(st.record)) {
         // 重启后首问:用持久化desc重建被动首轮,再接追问
         st.session.push({
           role: 'user',
           content: [
             { type: 'image_url', image_url: { url: dataUrl } },
-            { type: 'text', text: this.cfg.defaultPrompt },
+            { type: 'text', text: this.imagePrompt(st, this.cfg.defaultPrompt) },
           ],
         });
         st.session.push({ role: 'assistant', content: st.record.desc });
@@ -434,7 +443,7 @@ export class VisionService {
           role: 'user',
           content: [
             { type: 'image_url', image_url: { url: dataUrl } },
-            { type: 'text', text: prompt },
+            { type: 'text', text: this.imagePrompt(st, prompt) },
           ],
         });
       }
@@ -506,6 +515,7 @@ export class VisionService {
     if (st.dataUrl) return st.dataUrl;
     const { buffer, mime } = await this.ensureBytes(st);
     const display = this.displayImage(st, buffer, mime);
+    st.gifPreview = display.preview;
     st.dataUrl = this.toDataUrl(display.buffer, display.mime);
     return st.dataUrl;
   }
@@ -593,6 +603,10 @@ export class VisionService {
     }
   }
 
+  private currentDescription(rec: ImageRecord): boolean {
+    return !rec.gif || rec.gifPreviewVersion === GIF_PREVIEW_VERSION;
+  }
+
   /** 启动时从registry.jsonl重建:同id最新覆盖旧的,计数器接续 */
   private load(): void {
     if (!existsSync(this.registryPath)) return;
@@ -626,7 +640,7 @@ export class VisionService {
     // 内容去重索引重建:只收canonical记录(有desc且不是dup),按最终状态,与写入顺序无关
     for (const st of this.states.values()) {
       const rec = st.record;
-      if (rec.hash && rec.desc && !rec.dupOf && !this.hashIndex.has(rec.hash)) {
+      if (rec.hash && rec.desc && !rec.dupOf && this.currentDescription(rec) && !this.hashIndex.has(rec.hash)) {
         this.hashIndex.set(rec.hash, rec.id);
       }
     }
