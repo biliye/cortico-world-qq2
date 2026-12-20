@@ -3,9 +3,10 @@
  */
 import type { BlobInput, ToolOutcome } from 'cortico/core/types.ts';
 import { extOf } from './files.ts';
+import { pageNote, type GifPreview } from './gif-preview.ts';
 
 export const GIF_PREVIEW_NOTE =
-  '预览为 GIF 九宫图（从左到右、从上到下按顺序取帧）；保存或转发原 GIF 请用下方原件句柄，不要 save_blob 九宫图';
+  '预览为 GIF 分帧图（从左到右、从上到下看同一段动画的动作、表情和字幕变化，间隔不固定）；保存或转发原 GIF 请用下方原件句柄，不要 save_blob 分帧图';
 
 export function extractImageUrl(data: Record<string, unknown>): string {
   if (typeof data.url === 'string' && data.url) return data.url;
@@ -111,33 +112,43 @@ export function gifOriginalAttachment(id: string, bytes: Uint8Array, name?: stri
     bytes,
     mime: 'application/octet-stream',
     name: fileName,
-    fallbackText: `GIF 原件 ${id}（${fileName}，保存或转发动图请用此句柄，不要保存九宫图）`,
+    fallbackText: `GIF 原件 ${id}（${fileName}，保存或转发动图请用此句柄，不要保存分帧图）`,
   };
 }
 
-export function imageAttachment(id: string, bytes: Uint8Array, mime: string, gifPreview = false): BlobInput {
-  return { bytes, mime, name: id, fallbackText: `图片 ${id}${gifPreview ? '（GIF 九宫图）' : ''}` };
+export function gifPreviewNote(preview: GifPreview): string {
+  return GIF_PREVIEW_NOTE + '。' + pageNote(preview);
 }
 
-/** 按编号取回一张图片或它的 GIF 预览（GIF 预览同时附原件二进制句柄，避免误存九宫图）。 */
+export function imageAttachments(
+  id: string, bytes: Uint8Array, mime: string, preview?: GifPreview,
+): BlobInput[] {
+  if (!preview) return [{ bytes, mime, name: id, fallbackText: `图片 ${id}` }];
+  return preview.pages.map((page, i) => ({
+    bytes: page, mime: 'image/png', name: i ? `${id}-page-${i + 1}.png` : id,
+    fallbackText: `图片 ${id}（GIF 分帧图 ${i + 1}/${preview.pages.length}）`,
+  }));
+}
+
+/** 按编号取回一张图片或它的 GIF 预览（GIF 预览同时附原件二进制句柄，避免误存分帧图）。 */
 export function attachImage(
   id: string,
   bytes: Uint8Array,
   mime: string,
   described?: string,
-  gifPreview = false,
+  gifPreview?: GifPreview,
   gifOriginal?: { bytes: Uint8Array; name?: string },
 ): ToolOutcome {
   const head = described ?? `[图片 ${id}${mime === 'image/gif' ? '(GIF)' : ''} ${Math.round(bytes.byteLength / 1024)}KB]`;
   const note = gifPreview
-    ? ` ${GIF_PREVIEW_NOTE}。若需直接以 image/gif 挂载给视觉模型，可设 original=true。`
+    ? ` ${gifPreviewNote(gifPreview)}。若需直接以 image/gif 挂载给视觉模型，可设 original=true。`
     : '';
-  const blobs: BlobInput[] = [imageAttachment(id, bytes, mime, gifPreview)];
+  const blobs = imageAttachments(id, bytes, mime, gifPreview);
   if (gifPreview && gifOriginal) {
     blobs.push(gifOriginalAttachment(id, gifOriginal.bytes, gifOriginal.name));
   }
   const saveTip = gifPreview && gifOriginal
-    ? '要留住真动图请用下方「GIF 原件」的 log: 句柄调用 save_blob 存成 .gif（不要存九宫图）。'
+    ? '要留住真动图请用下方「GIF 原件」的 log: 句柄调用 save_blob 存成 .gif（不要存分帧图）。'
     : '要留就用 save_blob 存进你的工作区;不存的话它只在这次上下文里。';
   return {
     text: `${head} 取回来了。${note} ${saveTip}`,

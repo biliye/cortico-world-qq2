@@ -10,11 +10,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmS
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { Logger, LLMUsage } from 'cortico/core/types.ts';
-import type { VLMClient, VLMMessage } from './vlm.ts';
+import type { VLMClient, VLMContentPart, VLMMessage } from './vlm.ts';
 import { downloadImageBytes, MIME_EXT } from './image-download.ts';
 import { shortTime, nullLogger, readTextFile } from 'cortico/core/util.ts';
 import { VISION_DEFAULT_PROMPT } from './vision-prompt.ts';
-import { cachedGifPreview, isGif } from '../gif-preview.ts';
+import { cachedGifPreview, GIF_PREVIEW_VERSION, isGif, pageNote, type GifPreview } from '../gif-preview.ts';
 
 /** 一张图的持久化记录(registry.jsonl一行) */
 interface ImageRecord {
@@ -28,6 +28,8 @@ interface ImageRecord {
   mime?: string;
   /** 原图是 GIF。 */
   gif?: boolean;
+  /** 生成描述时采用的 GIF 预览版本。 */
+  gifPreviewVersion?: number;
   /** 被动识图描述(成功后填) */
   desc?: string;
   /** 失败简短原因(下载/识别失败后填) */
@@ -44,19 +46,19 @@ interface ImageState {
   record: ImageRecord;
   /** clear() 后置 false，阻止已经在途的下载/VLM回写已清空的缓存。 */
   active: boolean;
-  /** 图字节的data URL(下载后内存缓存;重启后惰性从文件重建) */
-  dataUrl?: string;
-  /** VLM session:[user([图,defaultPrompt]), assistant(desc), user(追问), assistant(答), ...] */
-  session: VLMMessage[];
+  /** 每图仅保留对话文字。请求时给首轮补上图片，避免常驻多页 Base64。 */
+  session: TextMessage[];
   /** 被动识图的promise(在跑/已跑);ask需等它闭合再继承上下文 */
   passivePromise?: Promise<void>;
   /** ask串行化链(同图并发追问排队,保护session顺序) */
   chain: Promise<void>;
-  /** 图片字节下载的in-flight promise(去重并发调用;失败后清空允许重试) */
+  /** 只合并进行中的读取，完成后释放原图字节。 */
   bytesPromise?: Promise<{ buffer: Uint8Array; mime: string }>;
   /** "下载+去重判定"这一步的in-flight/已完成promise(precheckDup与runPassive共用,只算一次) */
   resolvePromise?: Promise<ResolveResult>;
 }
+
+type TextMessage = VLMMessage & { content: string };
 
 /** resolveContent 结果:done=true 表示重复内容或下载失败,不进入 VLM。 */
 type ResolveResult = { done: true; ok: boolean } | { done: false };
@@ -213,8 +215,8 @@ export class VisionService {
     return { buffer, mime, ext: MIME_EXT[mime] ?? 'img' };
   }
 
-  /** 给主模型挂附件，GIF 优先使用已生成的九宫预览。 */
-  async getDisplayImage(id: string): Promise<{ buffer: Uint8Array; mime: string; preview?: true } | null> {
+  /** 一次返回原件和可选的分帧预览，二者始终取自同一份字节。 */
+  async getDisplayImage(id: string): Promise<{ buffer: Uint8Array; mime: string; preview?: GifPreview } | null> {
     const st = this.states.get(id);
     if (!st) return null;
     const { buffer, mime } = await this.ensureBytes(st);
@@ -330,32 +332,20 @@ export class VisionService {
         return;
       }
 
-      const dataUrl = await this.ensureDataUrl(st);
-      if (!st.active) return;
-      const prompt = st.record.gif && dataUrl.startsWith('data:image/png;')
-        ? this.cfg.defaultPrompt + '\nThe image is a GIF preview with frames arranged left to right, top to bottom.'
-        : this.cfg.defaultPrompt;
-      st.session = [
-        {
-          role: 'user',
-          content: [
-            { type: 'image_url', image_url: { url: dataUrl } },
-            { type: 'text', text: prompt },
-          ],
-        },
-      ];
       try {
-        const { text, usage } = await this.vlm.chat(st.session);
+        const first: TextMessage = { role: 'user', content: this.cfg.defaultPrompt };
+        const { text, usage } = await this.chatWithImage(st, [first]);
         this.reportUsage(usage);
         if (!st.active) return;
-        st.session.push({ role: 'assistant', content: text });
+        st.session = [first, { role: 'assistant', content: text }];
         st.record.desc = text;
+        if (st.record.gif) st.record.gifPreviewVersion = GIF_PREVIEW_VERSION;
         this.persist(st.record);
         this.hashIndex.set(st.record.hash!, st.record.id);
         emit(this.okText(st.record, text), this.metaOf(st.record, true));
       } catch (e) {
         if (!st.active) return;
-        // VLM失败:图字节已在(dataUrl/文件),但session无有效被动轮 → 清空,
+        // VLM失败:图字节已在本地,但session无有效被动轮 → 清空,
         // 允许日后ask基于图片重起新session
         st.session = [];
         st.record.failedReason = this.shortReason(e, '识别失败');
@@ -388,7 +378,7 @@ export class VisionService {
     }
     // 下载响应的 MIME 覆盖渲染阶段基于后缀推断的 GIF 标记。
     st.record.gif = mime === 'image/gif' || isGif(buffer);
-    const hash = (st.record.hash = this.hashOf(buffer));
+    const hash = (st.record.hash ??= this.hashOf(buffer));
 
     // 内容去重:字节与之前某张成功识别过的图相同 → 沿用其描述,不再跑VLM、
     // 也不把描述正文重复一遍(事件/内联文字只指向那张图的ID)
@@ -396,6 +386,7 @@ export class VisionService {
     const dupRec = dupId ? this.states.get(dupId)?.record : undefined;
     if (dupId && dupId !== st.record.id && dupRec?.desc) {
       st.record.desc = dupRec.desc;
+      st.record.gifPreviewVersion = dupRec.gifPreviewVersion;
       st.record.dupOf = dupId;
       this.persist(st.record);
       return { done: true, ok: true };
@@ -413,70 +404,32 @@ export class VisionService {
       }
     }
     if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
-    const dataUrl = await this.ensureDataUrl(st);
-    if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
-
-    if (st.session.length === 0) {
-      if (st.record.desc) {
-        // 重启后首问:用持久化desc重建被动首轮,再接追问
-        st.session.push({
-          role: 'user',
-          content: [
-            { type: 'image_url', image_url: { url: dataUrl } },
-            { type: 'text', text: this.cfg.defaultPrompt },
-          ],
-        });
-        st.session.push({ role: 'assistant', content: st.record.desc });
-        st.session.push({ role: 'user', content: prompt });
-      } else {
-        // 无被动描述(被动失败/从未跑) → 以[图,prompt]起新session
-        st.session.push({
-          role: 'user',
-          content: [
-            { type: 'image_url', image_url: { url: dataUrl } },
-            { type: 'text', text: prompt },
-          ],
-        });
-      }
-    } else {
-      st.session.push({ role: 'user', content: prompt });
+    const session = st.session.slice();
+    if (!session.length && st.record.desc && this.currentDescription(st.record)) {
+      session.push({ role: 'user', content: this.cfg.defaultPrompt });
+      session.push({ role: 'assistant', content: st.record.desc });
     }
-
-    // 发送前修剪:保证每次发给VLM的消息都不超上限(丢最早追问对,留带图首轮)
-    this.trimSession(st);
-    const { text, usage } = await this.vlm.chat(st.session);
+    session.push({ role: 'user', content: prompt });
+    // 保留首轮和本次问题，按对移除最早的追问。成功后才写回会话。
+    while (session.length > this.cfg.sessionMaxMessages && session.length >= 5) {
+      session.splice(2, 2);
+    }
+    const { text, usage } = await this.chatWithImage(st, session);
     this.reportUsage(usage);
     if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
-    st.session.push({ role: 'assistant', content: text });
+    st.session = [...session, { role: 'assistant', content: text }];
     return text;
   }
 
   /**
-   * session超容量时丢最早的追问对,永远保留首轮(带图的user + 首个assistant)。
-   * 首轮的user消息是唯一携带图片字节的消息,丢了模型就看不见图了。
-   */
-  private trimSession(st: ImageState): void {
-    const max = this.cfg.sessionMaxMessages;
-    if (st.session.length <= max) return;
-    const head = st.session.slice(0, 2);
-    let tail = st.session.slice(2);
-    while (head.length + tail.length > max && tail.length >= 2) {
-      tail = tail.slice(2);
-    }
-    st.session = [...head, ...tail];
-  }
-
-
-  /**
    * 解析图像的原始字节与 MIME;本地文件缺失时下载并落盘。失败抛错。
    * in-flight去重:并发调用(比如precheckDup超时后runPassive接手同一张图)
-   * 共享同一次下载,不会各发一次网络请求;失败后清空,允许下次重试。
+   * 共享同一次下载，后续调用从本地读取。
    */
   private ensureBytes(st: ImageState): Promise<{ buffer: Uint8Array; mime: string }> {
     if (!st.bytesPromise) {
-      st.bytesPromise = this.doEnsureBytes(st).catch((e) => {
+      st.bytesPromise = this.doEnsureBytes(st).finally(() => {
         st.bytesPromise = undefined;
-        throw e;
       });
     }
     return st.bytesPromise;
@@ -488,32 +441,48 @@ export class VisionService {
     if (rec.file) {
       const path = join(this.visionDir, rec.file);
       if (existsSync(path)) {
-        return { buffer: readFileSync(path), mime: rec.mime ?? 'image/jpeg' };
+        const buffer = readFileSync(path);
+        if (rec.hash && this.hashOf(buffer) !== rec.hash) {
+          throw new Error(`图片 ${rec.id} 本地文件与原件不符`);
+        }
+        return { buffer, mime: rec.mime ?? 'image/jpeg' };
       }
     }
     // 没有本地文件(下载曾失败/被清理)→ 现从url取
     const { buffer, mime } = await this.download(rec.url);
     if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
+    const hash = this.hashOf(buffer);
+    if (rec.hash && hash !== rec.hash) {
+      throw new Error(`图片 ${rec.id} 重新下载的内容与原件不符`);
+    }
     const file = this.saveImage(rec.id, buffer, mime);
+    rec.hash = hash;
     rec.file = file;
     rec.mime = mime;
     this.persist(rec);
     return { buffer, mime };
   }
 
-  /** 返回 VLM 请求使用的 data URL;缓存未命中时通过 ensureBytes 解析。 */
-  private async ensureDataUrl(st: ImageState): Promise<string> {
-    if (st.dataUrl) return st.dataUrl;
+  private async chatWithImage(st: ImageState, [first, ...rest]: TextMessage[]) {
     const { buffer, mime } = await this.ensureBytes(st);
+    if (!st.active) throw new Error(`图片 ${st.record.id} 已从缓存清除`);
     const display = this.displayImage(st, buffer, mime);
-    st.dataUrl = this.toDataUrl(display.buffer, display.mime);
-    return st.dataUrl;
+    const image = (bytes: Uint8Array, type: string): VLMContentPart =>
+      ({ type: 'image_url', image_url: { url: this.toDataUrl(bytes, type) } });
+    const parts = display.preview
+      ? display.preview.pages.map(page => image(page, 'image/png'))
+      : [image(display.buffer, display.mime)];
+    const text = display.preview
+      ? first.content + '\n这是同一段 GIF 的抽帧预览，从左到右、从上到下按时间排列。注意动作、表情和字幕的前后变化，重复格是同一场景。采样间隔不固定，跳过的动作不要猜测。' + pageNote(display.preview)
+      : first.content;
+    parts.push({ type: 'text', text });
+    return this.vlm.chat([{ role: 'user', content: parts }, ...rest]);
   }
 
-  private displayImage(st: ImageState, buffer: Uint8Array, mime: string): { buffer: Uint8Array; mime: string; preview?: true } {
+  private displayImage(st: ImageState, buffer: Uint8Array, mime: string): { buffer: Uint8Array; mime: string; preview?: GifPreview } {
     if (!st.active || !isGif(buffer)) return { buffer, mime };
     const preview = cachedGifPreview(this.visionDir, st.record.hash ?? this.hashOf(buffer), buffer);
-    return preview ? { buffer: preview, mime: 'image/png', preview: true } : { buffer, mime: 'image/gif' };
+    return { buffer, mime: 'image/gif', preview };
   }
 
   private async download(url: string): Promise<{ buffer: Uint8Array; mime: string }> {
@@ -593,6 +562,10 @@ export class VisionService {
     }
   }
 
+  private currentDescription(rec: ImageRecord): boolean {
+    return !rec.gif || rec.gifPreviewVersion === GIF_PREVIEW_VERSION;
+  }
+
   /** 启动时从registry.jsonl重建:同id最新覆盖旧的,计数器接续 */
   private load(): void {
     if (!existsSync(this.registryPath)) return;
@@ -626,7 +599,7 @@ export class VisionService {
     // 内容去重索引重建:只收canonical记录(有desc且不是dup),按最终状态,与写入顺序无关
     for (const st of this.states.values()) {
       const rec = st.record;
-      if (rec.hash && rec.desc && !rec.dupOf && !this.hashIndex.has(rec.hash)) {
+      if (rec.hash && rec.desc && !rec.dupOf && this.currentDescription(rec) && !this.hashIndex.has(rec.hash)) {
         this.hashIndex.set(rec.hash, rec.id);
       }
     }

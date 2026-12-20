@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { nullLogger, shortTime } from 'cortico/core/util.ts';
-import { cachedGifPreview, isGif } from './gif-preview.ts';
+import { cachedGifPreview, isGif, type GifPreview } from './gif-preview.ts';
 import { MIME_EXT, pickImageMime } from './onebot/image-download.ts';
 
 export interface ImageRecord {
@@ -46,8 +46,8 @@ export interface PrecheckResult {
   /** 原图字节。失败时为 undefined。 */
   bytes?: Uint8Array;
   mime?: string;
-  /** 给 Coo 投递的 GIF 九宫图。 */
-  preview?: Buffer;
+  /** 给 Coo 投递的 GIF 分帧图。 */
+  preview?: GifPreview;
   /** 直接内联进消息正文的一句(带 IMG-N 与查重结论) */
   text: string;
 }
@@ -230,7 +230,7 @@ export class ImageLibrary {
   }
 
   /** Older cache entries may only have the original GIF. Generate its preview on first lookup. */
-  readGifPreview(id: string, bytes: Uint8Array): Buffer | undefined {
+  readGifPreview(id: string, bytes: Uint8Array): GifPreview | undefined {
     if (!isGif(bytes)) return undefined;
     const hash = this.records.get(id)?.hash ?? createHash('sha256').update(bytes).digest('hex');
     return cachedGifPreview(this.dir, hash, bytes);

@@ -12,3 +12,14 @@ export function animatedGif(delay = 5): Buffer {
   }
   return target.subarray(0, writer.end());
 }
+
+/** White stripe moving across a dark background, with optional low contrast. */
+export function movingGif(contrast = 255): Buffer {
+  const target = Buffer.alloc(32768);
+  const writer = new GifWriter(target, 112, 8, { palette: [0, contrast * 0x010101] });
+  for (let frame = 0; frame < 114; frame++) {
+    const pixels = Array.from({ length: 112 * 8 }, (_, p) => (p + 112 - frame % 112) % 112 < 16 ? 1 : 0);
+    writer.addFrame(0, 0, 112, 8, pixels, { delay: 3 });
+  }
+  return target.subarray(0, writer.end());
+}

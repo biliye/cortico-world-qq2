@@ -1,0 +1,2 @@
+# Keep the embedded prompt identical to describe.json on Windows checkouts.
+src/ENV_PROMPT.md text eol=lf

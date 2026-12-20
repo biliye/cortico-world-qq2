@@ -19,7 +19,7 @@ import { functionCall, functionResult } from 'cortico/protocol/open-responses/co
 import { responsesInput } from 'cortico/providers/transport/responses-input.ts';
 import { listenForFetch } from './helpers/http-server.ts';
 import { MockNapCat } from './helpers/mock-napcat.ts';
-import { animatedGif, GIF_COLORS, GIF_HEIGHT, GIF_WIDTH } from './helpers/gif.ts';
+import { animatedGif, GIF_COLORS, GIF_HEIGHT, GIF_WIDTH, movingGif } from './helpers/gif.ts';
 import { QQ2World } from '../src/world.ts';
 import type { QQMode } from '../src/modes.ts';
 
@@ -130,7 +130,7 @@ async function serveImage(png: Uint8Array): Promise<typeof imageServer> {
   const server = createServer((req, res) => {
     if (req.url?.startsWith('/gif')) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
-      res.end(gif);
+      res.end(req.url === '/gif-motion' ? movingGif() : gif);
       return;
     }
     if (req.url === '/a.png' || req.url === '/generic-image') {
@@ -1844,6 +1844,22 @@ async function expectBinaryHandoff(world: QQ2World, id: string, filename: string
 }
 
 describe('取图(真回路:真 HTTP 图床)', () => {
+  it.each([4000, 0])('三张 GIF 拼图顺序投递，原件仅一份（等待 %d ms）', async waitMs => {
+    if (!waitMs) await reboot(undefined, undefined, waitMs);
+    const events = () => host.pushed.filter(p => p.event.type === (waitMs ? 'qq.message' : 'qq.image'));
+    mock.emitGroupMessage({
+      user_id: 111,
+      segments: [{ type: 'image', data: { url: imageServer.url('gif-motion') } }],
+    });
+    await waitUntil(() => events().length === 1);
+    const ev = events()[0]!.event as unknown as Record<string, unknown>;
+    expect(String(ev.text)).toContain('按图片顺序连续阅读');
+    expect(blobsOf(ev).map(b => b.mime)).toEqual(['image/png', 'image/png', 'image/png', 'application/octet-stream']);
+    expect(Buffer.from(blobsOf(ev)[3]!.bytes!)).toEqual(movingGif());
+    const retrieved = await callTool('qq2_get_image', { image_id: 'IMG-1' }) as Record<string, unknown>;
+    expect(blobsOf(retrieved)).toEqual(blobsOf(ev));
+  });
+
   it.each([4000, 0])('GIF 预览投递、保存原件与重复跳过（等待 %d ms）', async (waitMs) => {
     if (!waitMs) await reboot(undefined, undefined, waitMs);
     const events = () => host.pushed.filter((p) => p.event.type === (waitMs ? 'qq.message' : 'qq.image'));
@@ -1859,7 +1875,7 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     expect(origBlob?.mime).toBe('application/octet-stream');
     expect(origBlob?.name).toBe('IMG-1.gif');
     expect(Buffer.from(origBlob!.bytes!)).toEqual(animatedGif());
-    expect(String(ev.text)).toContain('GIF 九宫图');
+    expect(String(ev.text)).toContain('GIF 分帧图');
     const png = PNG.sync.read(Buffer.from(blob!.bytes!));
     const gap = 3;
     expect([png.width, png.height]).toEqual([GIF_WIDTH * 3 + gap * 2, GIF_HEIGHT * 3 + gap * 2]);
@@ -2115,7 +2131,7 @@ describe('按编号取回旧图(真回路:真的从盘上读那份字节)', () =
   const call = (world: QQ2World, imageId: unknown) =>
     getImage(world).handler({ image_id: imageId }, {} as Parameters<ReturnType<typeof getImage>['handler']>[1]);
 
-  it('旧 GIF 只有原件，重启后离线补建九宫图', async () => {
+  it('旧 GIF 只有原件，重启后离线补建分帧图', async () => {
     mock.emitGroupMessage({
       user_id: 111,
       segments: [{ type: 'image', data: { url: imageServer.url('gif') } }],
