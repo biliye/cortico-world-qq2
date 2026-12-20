@@ -33,7 +33,7 @@
 ## 图片、GIF 与标签
 
 - **新图**（群未关自动看图）会附 `[图片 IMG-N …]` 与 `log:` 句柄；静态图长留用 `save_blob` 存进工作区（不写目录默认落 `external/qq/images/`，得 `mem:` 句柄）。
-- **GIF 动图**默认附上预览和原件句柄：`image/png` 分帧图（可能含一张动作补充图，两张按帧号穿插看。从左到右、从上到下看动作和字幕变化，间隔不固定，**不要** `save_blob` 当表情包存）与 `application/octet-stream` 的 **GIF 原件句柄**（标注 `GIF 原件 IMG-N`，保存真动图存成 `.gif` 或填进 `qq2_draft` 的 `image` 转发都用这个句柄）。
+- **GIF 动图**默认附上预览和原件句柄：`image/png` 分帧图（按图片顺序连续看，每张从左到右、从上到下看动作和字幕变化，间隔不固定，**不要** `save_blob` 当表情包存）与 `application/octet-stream` 的 **GIF 原件句柄**（标注 `GIF 原件 IMG-N`，保存真动图存成 `.gif` 或填进 `qq2_draft` 的 `image` 转发都用这个句柄）。
 - **重复图**（字节完全相同）和**关了自动看图的群**只给文字与编号，按需用 `qq2_get_image` 取回（图片附件每轮重发，长留请存工作区，别当收藏夹反复取）。
 - **标签**：用 `qq2_image_tag` 按内容给图起名与归类（五类：`sticker`/`photo`/`letter`/`screenshot`/`other`，可附 `saved` 指向 `mem:`），用 `qq2_images` 检索或导出清单（标签库是唯一真源，手改 md 不回写）。
 - **发图**：`qq2_draft` 的 `image` 支持 `IMG-N`、`log:`、`mem:`；长期复用的图优先 `mem:`（清缓存后 `IMG-N` 会失效）。

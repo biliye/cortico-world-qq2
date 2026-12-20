@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GifWriter } from 'omggif';
@@ -21,12 +21,18 @@ function animation(size: number, draw: (w: GifWriter) => void): Buffer {
 }
 
 function tiles(bytes: Buffer, edge = 8, x = 0, y = 0): number[] {
-  const png = PNG.sync.read(cachedGifPreview(dir, hash, bytes)!.overview);
-  expect([png.width, png.height]).toEqual([4 * edge + 9, 4 * edge + 9]);
-  return Array.from({ length: 16 }, (_, i) => {
-    const row = Math.floor(i / 4) * (edge + 3) + y;
-    const col = (i % 4) * (edge + 3) + x;
-    return png.data.readUIntBE((row * png.width + col) * 4, 3);
+  const preview = cachedGifPreview(dir, hash, bytes)!;
+  return preview.pages.flatMap((page, pageIndex) => {
+    const png = PNG.sync.read(page);
+    const columns = (png.width + 3) / (edge + 3);
+    const rows = (png.height + 3) / (edge + 3);
+    expect(Number.isInteger(columns) && Number.isInteger(rows)).toBe(true);
+    expect(rows * columns).toBe(preview.frames[pageIndex]!.length);
+    return Array.from({ length: rows * columns }, (_, i) => {
+      const row = Math.floor(i / columns) * (edge + 3) + y;
+      const col = (i % columns) * (edge + 3) + x;
+      return png.data.readUIntBE((row * png.width + col) * 4, 3);
+    });
   });
 }
 
@@ -61,7 +67,7 @@ it('全帧解码超过预算时仍能跨独立帧取到结尾', () => {
     const pixels = Array(512 * 512).fill(1);
     for (let i = 0; i < 130; i++) w.addFrame(0, 0, 512, 512, i === 129 ? pixels.fill(2) : pixels);
   });
-  expect(tiles(gif, 240)).toEqual([...Array(15).fill(palette[1]), palette[2]]);
+  expect(tiles(gif, 240)).toEqual([...Array(40).fill(palette[1]), palette[2]]);
 });
 
 it('减少候选帧时，仍合成未选中的局部更新和清除操作', () => {
@@ -89,34 +95,34 @@ it('相同幅度的变化优先取停留较久的画面', () => {
   expect(tiles(gif)[1]).toBe(palette[2]);
 });
 
-it('大幅移动额外投一张按帧号排序的九宫图，像素与总览不重复，读缓存保持一致', () => {
+it.each([
+  [1, [1]], [2, [2]], [3, [3]], [4, [4]], [5, [4]], [6, [6]], [8, [6]],
+  [9, [9]], [11, [9]], [12, [12]], [15, [12]], [16, [16]], [59, [16]],
+  [60, [16, 4]], [66, [16, 6]], [75, [16, 9]], [84, [16, 12]],
+  [96, [16, 16]], [129, [16, 16, 9]], [192, [16, 16, 16, 16]], [2048, [16, 16, 16, 16]],
+] as [number, number[]][])('%i 帧按比例分页，降档后跨页帧号和像素逐格一致', (count, sizes) => {
+  const gif = animation(8, w => {
+    for (let i = 0; i < count; i++) w.addFrame(0, 0, 8, 8, Array(64).fill(i % 4));
+  });
+  const { pages, frames } = cachedGifPreview(dir, hash, gif)!;
+  expect(pages).toHaveLength(sizes.length);
+  expect(frames.map(f => f.length)).toEqual(sizes);
+  const numbers = frames.flat();
+  expect(numbers[0]).toBe(1);
+  expect(numbers.at(-1)).toBe(count);
+  expect(numbers.every((n, i) => !i || n > numbers[i - 1]!)).toBe(true);
+  expect(tiles(gif)).toEqual(numbers.map(n => palette[(n - 1) % 4]));
+});
+
+it('宽图末页六格按两列三行排列，丢失中间页后整组离线重建', () => {
   const gif = movingGif();
   const preview = cachedGifPreview(dir, hash, gif)!;
-  const motion = preview.motion!;
-  const png = PNG.sync.read(motion.png);
-  expect([png.width, png.height]).toEqual([342, 30]);
-  expect(motion.detailFrames).toHaveLength(9);
-  expect(new Set([...motion.overviewFrames, ...motion.detailFrames]).size).toBe(25);
-  expect(motion.detailFrames).toEqual([...motion.detailFrames].sort((a, b) => a - b));
-  motion.detailFrames.forEach((frame, i) => {
-    const offset = Math.floor(i / 3) * 11 * png.width + i % 3 * 115;
-    expect(png.data[(offset + frame - 1) * 4]).toBe(255);
-    expect(png.data[(offset + frame - 2) * 4]).toBe(0);
-  });
+  const last = PNG.sync.read(preview.pages[2]!);
+  expect([last.width, last.height]).toEqual([227, 30]);
+  const middle = readdirSync(dir).find(name => name.endsWith('.1.gif-preview.png'))!;
+  rmSync(join(dir, middle));
   expect(cachedGifPreview(dir, hash, gif)).toEqual(preview);
-});
-
-it.each([0, 15])('静止或轻微变化只投总览（对比度 %i）', contrast => {
-  const preview = cachedGifPreview(dir, hash, movingGif(contrast))!;
-  expect(preview.overview).toBeDefined();
-  expect(preview.motion).toBeUndefined();
-});
-
-it('反复切换两幅画面不补重复帧', () => {
-  const gif = animation(8, w => {
-    for (let i = 0; i < 100; i++) w.addFrame(0, 0, 8, 8, Array(64).fill(i % 2));
-  });
-  expect(cachedGifPreview(dir, hash, gif)!.motion).toBeUndefined();
+  expect(readdirSync(dir)).toContain(middle);
 });
 
 it('超过帧数上限时保留原有兜底', () => {

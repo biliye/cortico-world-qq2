@@ -14,7 +14,7 @@ import type { VLMClient, VLMContentPart, VLMMessage } from './vlm.ts';
 import { downloadImageBytes, MIME_EXT } from './image-download.ts';
 import { shortTime, nullLogger, readTextFile } from 'cortico/core/util.ts';
 import { VISION_DEFAULT_PROMPT } from './vision-prompt.ts';
-import { cachedGifPreview, GIF_PREVIEW_VERSION, isGif, motionNote, type GifMotion } from '../gif-preview.ts';
+import { cachedGifPreview, GIF_PREVIEW_VERSION, isGif, pageNote, type GifPreview } from '../gif-preview.ts';
 
 /** 一张图的持久化记录(registry.jsonl一行) */
 interface ImageRecord {
@@ -48,8 +48,7 @@ interface ImageState {
   active: boolean;
   /** 图字节的data URL(下载后内存缓存;重启后惰性从文件重建) */
   imageParts?: VLMContentPart[];
-  motionHint?: string;
-  gifPreview?: boolean;
+  pageHint?: string;
   /** VLM session:[user([图,defaultPrompt]), assistant(desc), user(追问), assistant(答), ...] */
   session: VLMMessage[];
   /** 被动识图的promise(在跑/已跑);ask需等它闭合再继承上下文 */
@@ -218,7 +217,7 @@ export class VisionService {
   }
 
   /** 给主模型挂附件，GIF 优先使用已生成的分帧预览。 */
-  async getDisplayImage(id: string): Promise<{ buffer: Uint8Array; mime: string; preview?: true; motion?: GifMotion } | null> {
+  async getDisplayImage(id: string): Promise<{ buffer: Uint8Array; mime: string; preview?: GifPreview } | null> {
     const st = this.states.get(id);
     if (!st) return null;
     const { buffer, mime } = await this.ensureBytes(st);
@@ -409,8 +408,8 @@ export class VisionService {
 
 
   private imagePrompt(st: ImageState, prompt: string): string {
-    return st.gifPreview
-      ? prompt + '\n这是同一段 GIF 的抽帧预览，从左到右、从上到下按时间排列。注意动作、表情和字幕的前后变化，重复格是同一场景。采样间隔不固定，跳过的动作不要猜测。' + (st.motionHint ?? '')
+    return st.pageHint
+      ? prompt + '\n这是同一段 GIF 的抽帧预览，从左到右、从上到下按时间排列。注意动作、表情和字幕的前后变化，重复格是同一场景。采样间隔不固定，跳过的动作不要猜测。' + st.pageHint
       : prompt;
   }
 
@@ -516,21 +515,19 @@ export class VisionService {
     if (st.imageParts) return st.imageParts;
     const { buffer, mime } = await this.ensureBytes(st);
     const display = this.displayImage(st, buffer, mime);
-    st.gifPreview = display.preview;
     const image = (bytes: Uint8Array, type: string): VLMContentPart =>
       ({ type: 'image_url', image_url: { url: this.toDataUrl(bytes, type) } });
-    st.imageParts = [image(display.buffer, display.mime)];
-    if (display.motion) {
-      st.imageParts.push(image(display.motion.png, 'image/png'));
-      st.motionHint = motionNote(display.motion);
-    }
+    st.imageParts = display.preview
+      ? display.preview.pages.map(page => image(page, 'image/png'))
+      : [image(display.buffer, display.mime)];
+    if (display.preview) st.pageHint = pageNote(display.preview);
     return st.imageParts;
   }
 
-  private displayImage(st: ImageState, buffer: Uint8Array, mime: string): { buffer: Uint8Array; mime: string; preview?: true; motion?: GifMotion } {
+  private displayImage(st: ImageState, buffer: Uint8Array, mime: string): { buffer: Uint8Array; mime: string; preview?: GifPreview } {
     if (!st.active || !isGif(buffer)) return { buffer, mime };
     const preview = cachedGifPreview(this.visionDir, st.record.hash ?? this.hashOf(buffer), buffer);
-    return preview ? { buffer: preview.overview, mime: 'image/png', preview: true, motion: preview.motion } : { buffer, mime: 'image/gif' };
+    return preview ? { buffer: preview.pages[0]!, mime: 'image/png', preview } : { buffer, mime: 'image/gif' };
   }
 
   private async download(url: string): Promise<{ buffer: Uint8Array; mime: string }> {

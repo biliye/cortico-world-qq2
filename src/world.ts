@@ -1107,7 +1107,7 @@ export class QQ2World implements World {
         imageResults.push(done);
         if (!done) return images.placeholder(it.id, it.gif);
         const newAndOk = !done.record.dupOf && !done.record.failedReason;
-        if (attachAllowed && done.preview) return withNote(done.text, gifPreviewNote(done.preview.motion));
+        if (attachAllowed && done.preview) return withNote(done.text, gifPreviewNote(done.preview));
         return !attachAllowed && newAndOk ? withNote(done.text, attachOffNote(it.id)) : done.text;
       };
       // 分享卡片的封面**不取**:那是链接预览图,但保留卡片里的来源/标题/链接。
@@ -1180,7 +1180,7 @@ export class QQ2World implements World {
         if (!attachAllowed || earlyResolved[i]!.meta.dup_of) continue;
         const got = await this.vision.getDisplayImage(collected[i].id).catch(() => null);
         if (got) {
-          blobs.push(...imageAttachments(collected[i].id, got.buffer, got.mime, got.preview, got.motion));
+          blobs.push(...imageAttachments(collected[i].id, got.buffer, got.mime, got.preview));
           if (got.preview) {
             const orig = await this.vision.getImageBytes(collected[i].id).catch(() => null);
             if (orig) blobs.push(gifOriginalAttachment(collected[i].id, orig.buffer, this.vision.filename(collected[i].id)));
@@ -1195,8 +1195,8 @@ export class QQ2World implements World {
         const done = imageResults[i];
         if (!done?.bytes) continue;
         if (!attachAllowed || done.record.dupOf) continue;
-        blobs.push(...imageAttachments(collected[i].id, done.preview?.overview ?? done.bytes,
-          done.preview ? 'image/png' : (done.mime ?? 'image/jpeg'), !!done.preview, done.preview?.motion));
+        blobs.push(...imageAttachments(collected[i].id, done.bytes,
+          done.mime ?? 'image/jpeg', done.preview));
         if (done.preview) {
           blobs.push(gifOriginalAttachment(collected[i].id, done.bytes, this.images.filename(collected[i].id)));
         }
@@ -1294,7 +1294,7 @@ export class QQ2World implements World {
             void display.then(async (got) => {
               const eventBlobs: BlobInput[] = [];
               if (got) {
-                eventBlobs.push(...imageAttachments(img.id, got.buffer, got.mime, got.preview, got.motion));
+                eventBlobs.push(...imageAttachments(img.id, got.buffer, got.mime, got.preview));
                 if (got.preview) {
                   const orig = await this.vision!.getImageBytes(img.id).catch(() => null);
                   if (orig) eventBlobs.push(gifOriginalAttachment(img.id, orig.buffer, this.vision!.filename(img.id)));
@@ -1302,7 +1302,7 @@ export class QQ2World implements World {
               }
               return pushFollowUp({
                 type: 'qq.vision',
-                text: got?.preview ? withNote(text, gifPreviewNote(got.motion)) : text,
+                text: got?.preview ? withNote(text, gifPreviewNote(got.preview)) : text,
                 meta: visionMeta,
                 ...(eventBlobs.length ? { blobs: eventBlobs } : {}),
               });
@@ -1321,13 +1321,13 @@ export class QQ2World implements World {
         void this.images!.resolve(img.id).then((got) => {
           const isDup = !!got.record.dupOf;
           const newAndOk = !isDup && !got.record.failedReason;
-          const attach = attachAllowed && !isDup ? (got.preview?.overview ?? got.bytes) : undefined;
+          const attach = attachAllowed && !isDup ? got.bytes : undefined;
           const text = attach && got.preview
-            ? withNote(got.text, gifPreviewNote(got.preview.motion))
+            ? withNote(got.text, gifPreviewNote(got.preview))
             : attachAllowed || !newAndOk ? got.text : withNote(got.text, attachOffNote(img.id));
           const eventBlobs: BlobInput[] = [];
           if (attach) {
-            eventBlobs.push(...imageAttachments(img.id, attach, got.preview ? 'image/png' : (got.mime ?? 'image/jpeg'), !!got.preview, got.preview?.motion));
+            eventBlobs.push(...imageAttachments(img.id, attach, got.mime ?? 'image/jpeg', got.preview));
             if (got.preview && got.bytes) {
               eventBlobs.push(gifOriginalAttachment(img.id, got.bytes, this.images!.filename(img.id)));
             }

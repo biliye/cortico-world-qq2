@@ -135,7 +135,7 @@ it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果',
   await new Promise<void>((resolve) => vision.startPassive(first, () => resolve()));
   const [image] = chat.mock.calls[0]![0][0]!.content;
   expect(image).toMatchObject({ type: 'image_url', image_url: { url: expect.stringMatching(/^data:image\/png;/) } });
-  expect((await vision.getDisplayImage(first))?.preview).toBe(true);
+  expect((await vision.getDisplayImage(first))?.preview?.pages).toHaveLength(1);
   expect((await vision.getImageBytes(first))?.buffer).toEqual(new Uint8Array(gif));
   const second = vision.registerImage('b');
   expect((await vision.precheckDup(second))?.meta.dup_of).toBe(first);
@@ -154,7 +154,7 @@ it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果',
   expect(original).toMatchObject({ blobs: [{ mime: 'image/gif' }] });
 });
 
-it('高动态 GIF 两张图在一次请求中送达，重启追问保留帧号和原件', async () => {
+it('114 帧 GIF 三张图在一次请求中送达，重启追问保留帧号和原件', async () => {
   const gif = movingGif();
   const chat = vi.fn(async (_messages: VLMMessage[]) => ({
     text: '白条移动',
@@ -175,20 +175,20 @@ it('高动态 GIF 两张图在一次请求中送达，重启追问保留帧号�
   const ctx = {} as Parameters<typeof tool.handler>[1];
   const got = await tool.handler({ image_id: id }, ctx);
   expect(got).toMatchObject({ blobs: [
-    { mime: 'image/png' }, { mime: 'image/png' }, { mime: 'application/octet-stream' },
+    { mime: 'image/png' }, { mime: 'image/png' }, { mime: 'image/png' }, { mime: 'application/octet-stream' },
   ] });
   if (typeof got === 'string') throw new Error(got);
   const bytes = got.blobs!.map(b => {
     if (!('bytes' in b)) throw new Error('Expected inline image bytes');
     return Buffer.from(b.bytes);
   });
-  expect(bytes[2]).toEqual(gif);
-  const urls = bytes.slice(0, 2).map(b => 'data:image/png;base64,' + b.toString('base64'));
+  expect(bytes[3]).toEqual(gif);
+  const urls = bytes.slice(0, 3).map(b => 'data:image/png;base64,' + b.toString('base64'));
   expect(chat).toHaveBeenCalledTimes(2);
   for (const [messages] of chat.mock.calls) {
     expect(messages[0]!.content).toEqual([
       ...urls.map(url => ({ type: 'image_url', image_url: { url } })),
-      { type: 'text', text: expect.stringContaining('按帧号穿插理解') },
+      { type: 'text', text: expect.stringContaining('按图片顺序连续阅读') },
     ]);
   }
   expect(await tool.handler({ image_id: id, original: true }, ctx)).toMatchObject({ blobs: [{ mime: 'image/gif' }] });

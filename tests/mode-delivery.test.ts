@@ -1844,7 +1844,7 @@ async function expectBinaryHandoff(world: QQ2World, id: string, filename: string
 }
 
 describe('取图(真回路:真 HTTP 图床)', () => {
-  it.each([4000, 0])('动作补充图随总览投递，原件仅一份（等待 %d ms）', async waitMs => {
+  it.each([4000, 0])('三张 GIF 拼图顺序投递，原件仅一份（等待 %d ms）', async waitMs => {
     if (!waitMs) await reboot(undefined, undefined, waitMs);
     const events = () => host.pushed.filter(p => p.event.type === (waitMs ? 'qq.message' : 'qq.image'));
     mock.emitGroupMessage({
@@ -1853,9 +1853,9 @@ describe('取图(真回路:真 HTTP 图床)', () => {
     });
     await waitUntil(() => events().length === 1);
     const ev = events()[0]!.event as unknown as Record<string, unknown>;
-    expect(String(ev.text)).toContain('按帧号穿插理解');
-    expect(blobsOf(ev).map(b => b.mime)).toEqual(['image/png', 'image/png', 'application/octet-stream']);
-    expect(Buffer.from(blobsOf(ev)[2]!.bytes!)).toEqual(movingGif());
+    expect(String(ev.text)).toContain('按图片顺序连续阅读');
+    expect(blobsOf(ev).map(b => b.mime)).toEqual(['image/png', 'image/png', 'image/png', 'application/octet-stream']);
+    expect(Buffer.from(blobsOf(ev)[3]!.bytes!)).toEqual(movingGif());
     const retrieved = await callTool('qq2_get_image', { image_id: 'IMG-1' }) as Record<string, unknown>;
     expect(blobsOf(retrieved)).toEqual(blobsOf(ev));
   });

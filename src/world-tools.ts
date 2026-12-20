@@ -637,10 +637,10 @@ async function getImageViaLibrary(
   }
   const preview = original ? undefined : images.readGifPreview(id, got.bytes);
   return preview
-    ? attachImage(id, preview.overview, 'image/png', images.describeId(id), true, {
+    ? attachImage(id, got.bytes, got.mime, images.describeId(id), preview, {
         bytes: got.bytes,
         name: images.filename(id),
-      }, preview.motion)
+      })
     : attachImage(id, got.bytes, got.mime, images.describeId(id));
 }
 
@@ -654,16 +654,15 @@ async function getImageViaVision(
   try {
     const got = original ? await vision.getImageBytes(id) : await vision.getDisplayImage(id);
     if (!got) return imageNotFound(id);
-    const isPreview = 'preview' in got && got.preview === true;
-    const orig = isPreview ? await vision.getImageBytes(id).catch(() => null) : null;
+    const preview = 'preview' in got ? got.preview : undefined;
+    const orig = preview ? await vision.getImageBytes(id).catch(() => null) : null;
     return attachImage(
       id,
       got.buffer,
       got.mime,
       undefined,
-      isPreview,
+      preview,
       orig ? { bytes: orig.buffer, name: vision.filename(id) } : undefined,
-      'motion' in got ? got.motion : undefined,
     );
   } catch (e) {
     return `[取回失败] ${e instanceof Error ? e.message : String(e)}`;
