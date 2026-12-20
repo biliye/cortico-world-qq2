@@ -9,7 +9,7 @@ import { ImageLibrary, type ImageLibraryDeps } from '../src/images.ts';
 import { VisionService, VISION_DEFAULTS } from '../src/onebot/vision.ts';
 import type { VLMMessage } from '../src/onebot/vlm.ts';
 import { QQ2World } from '../src/world.ts';
-import { animatedGif } from './helpers/gif.ts';
+import { animatedGif, movingGif } from './helpers/gif.ts';
 
 let dir: string;
 
@@ -152,6 +152,46 @@ it('辅助视觉也读九宫图，重复 GIF 复用原图哈希的识别结果',
     ],
   });
   expect(original).toMatchObject({ blobs: [{ mime: 'image/gif' }] });
+});
+
+it('高动态 GIF 两张图在一次请求中送达，重启追问保留帧号和原件', async () => {
+  const gif = movingGif();
+  const chat = vi.fn(async (_messages: VLMMessage[]) => ({
+    text: '白条移动',
+    usage: { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, cacheMissTokens: 0 },
+  }));
+  const create = () => new VisionService({
+    dataDir: dir, timezone: 'Asia/Shanghai', cfg: VISION_DEFAULTS, vlm: { chat },
+    fetchImpl: fakeFetch({ a: gif }),
+  });
+  const vision = create();
+  const id = vision.registerImage('a');
+  await new Promise<void>(resolve => vision.startPassive(id, () => resolve()));
+  expect(chat).toHaveBeenCalledTimes(1);
+  const restored = create();
+  await restored.ask(id, '怎么移动的？');
+  const world = new QQ2World({ wsUrl: 'ws://127.0.0.1:1', groups: [], privates: [], token: '', dataDir: dir }, { vision: restored });
+  const tool = world.tools().find(t => t.name === 'qq2_get_image')!;
+  const ctx = {} as Parameters<typeof tool.handler>[1];
+  const got = await tool.handler({ image_id: id }, ctx);
+  expect(got).toMatchObject({ blobs: [
+    { mime: 'image/png' }, { mime: 'image/png' }, { mime: 'application/octet-stream' },
+  ] });
+  if (typeof got === 'string') throw new Error(got);
+  const bytes = got.blobs!.map(b => {
+    if (!('bytes' in b)) throw new Error('Expected inline image bytes');
+    return Buffer.from(b.bytes);
+  });
+  expect(bytes[2]).toEqual(gif);
+  const urls = bytes.slice(0, 2).map(b => 'data:image/png;base64,' + b.toString('base64'));
+  expect(chat).toHaveBeenCalledTimes(2);
+  for (const [messages] of chat.mock.calls) {
+    expect(messages[0]!.content).toEqual([
+      ...urls.map(url => ({ type: 'image_url', image_url: { url } })),
+      { type: 'text', text: expect.stringContaining('按帧号穿插理解') },
+    ]);
+  }
+  expect(await tool.handler({ image_id: id, original: true }, ctx)).toMatchObject({ blobs: [{ mime: 'image/gif' }] });
 });
 
 it('GIF 主动看图、被动识别和重启后追问均说明时间顺序，旧描述不再遮住新预览', async () => {

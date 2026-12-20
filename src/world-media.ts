@@ -3,6 +3,7 @@
  */
 import type { BlobInput, ToolOutcome } from 'cortico/core/types.ts';
 import { extOf } from './files.ts';
+import { motionNote, type GifMotion } from './gif-preview.ts';
 
 export const GIF_PREVIEW_NOTE =
   '预览为 GIF 分帧图（从左到右、从上到下看同一段动画的动作、表情和字幕变化，间隔不固定）；保存或转发原 GIF 请用下方原件句柄，不要 save_blob 分帧图';
@@ -115,8 +116,19 @@ export function gifOriginalAttachment(id: string, bytes: Uint8Array, name?: stri
   };
 }
 
-export function imageAttachment(id: string, bytes: Uint8Array, mime: string, gifPreview = false): BlobInput {
-  return { bytes, mime, name: id, fallbackText: `图片 ${id}${gifPreview ? '（GIF 分帧图）' : ''}` };
+export function gifPreviewNote(motion?: GifMotion): string {
+  return motion ? GIF_PREVIEW_NOTE + '。' + motionNote(motion) : GIF_PREVIEW_NOTE;
+}
+
+export function imageAttachments(
+  id: string, bytes: Uint8Array, mime: string, gifPreview = false, motion?: GifMotion,
+): BlobInput[] {
+  const blobs: BlobInput[] = [{ bytes, mime, name: id, fallbackText: `图片 ${id}${gifPreview ? '（GIF 分帧图）' : ''}` }];
+  if (motion) blobs.push({
+    bytes: motion.png, mime: 'image/png', name: `${id}-motion.png`,
+    fallbackText: `图片 ${id}（GIF 动作补充图）`,
+  });
+  return blobs;
 }
 
 /** 按编号取回一张图片或它的 GIF 预览（GIF 预览同时附原件二进制句柄，避免误存分帧图）。 */
@@ -127,12 +139,13 @@ export function attachImage(
   described?: string,
   gifPreview = false,
   gifOriginal?: { bytes: Uint8Array; name?: string },
+  motion?: GifMotion,
 ): ToolOutcome {
   const head = described ?? `[图片 ${id}${mime === 'image/gif' ? '(GIF)' : ''} ${Math.round(bytes.byteLength / 1024)}KB]`;
   const note = gifPreview
-    ? ` ${GIF_PREVIEW_NOTE}。若需直接以 image/gif 挂载给视觉模型，可设 original=true。`
+    ? ` ${gifPreviewNote(motion)}。若需直接以 image/gif 挂载给视觉模型，可设 original=true。`
     : '';
-  const blobs: BlobInput[] = [imageAttachment(id, bytes, mime, gifPreview)];
+  const blobs = imageAttachments(id, bytes, mime, gifPreview, motion);
   if (gifPreview && gifOriginal) {
     blobs.push(gifOriginalAttachment(id, gifOriginal.bytes, gifOriginal.name));
   }

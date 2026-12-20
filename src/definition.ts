@@ -172,8 +172,8 @@ export const QQ2: WorldDefinition<QQConfigSection> = {
         en: 'Asks the auxiliary vision model a question about an image; present only when auxiliary vision is set up.',
       },
       qq2_get_image: {
-        zh: '按 IMG 编号取图，GIF 默认同时挂分帧预览和原 GIF 句柄（存原图用后者），设 original=true 直接返回 GIF 视觉图。盘上有就不联网。',
-        en: 'Fetch an image by its IMG id. GIFs return a chronological frame grid plus a binary handle for the original GIF (set original=true to attach the GIF directly). Uses the local copy when available.',
+        zh: '按 IMG 编号取图，GIF 默认附总览、可选的动作补充图和原 GIF 句柄（存原图用后者），设 original=true 直接返回 GIF 视觉图。盘上有就不联网。',
+        en: 'Fetch an image by its IMG id. GIFs return a chronological frame grid, optionally a second grid of intermediate frames, plus a binary handle for the original GIF (set original=true to attach the GIF directly). Uses the local copy when available.',
       },
       qq2_image_tag: {
         zh: '给一张来过的图起个自己的名字和固定类别(表情包/合影/信/截图/其他);同内容的图共用一条标签。',

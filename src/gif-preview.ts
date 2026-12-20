@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { GifReader } from 'omggif';
 import { PNG } from 'pngjs';
 
-export const GIF_PREVIEW_VERSION = 2;
+export const GIF_PREVIEW_VERSION = 3;
 const TILE_LIMIT = 240;
 const GUTTER = 3;
 // Bound the work from unsolicited files independently of the download limit.
@@ -95,7 +95,61 @@ function changeScore(current: Uint8Array, previous: Uint8Array, delay: number): 
   return diff * (1 + Math.min(delay, 50) / 100);
 }
 
-function renderGifPreview(bytes: Uint8Array): Buffer | undefined {
+export interface GifMotion {
+  png: Buffer;
+  overviewFrames: number[];
+  detailFrames: number[];
+}
+
+export interface GifPreview {
+  overview: Buffer;
+  motion?: GifMotion;
+}
+
+export function motionNote(motion: GifMotion): string {
+  return `第一张是全程总览（帧 ${motion.overviewFrames.join(',')}），第二张补充同一段动作（帧 ${motion.detailFrames.join(',')}）。按帧号穿插理解，第二张不是后续剧情。`;
+}
+
+interface Sample {
+  frame: number;
+  rgb: Uint8Array;
+}
+
+interface Midpoint extends Sample {
+  tile: PNG;
+}
+
+// Measure novelty against the entire overview, then against each extra tile
+// already chosen. This suppresses static holds, repeated loops and hard cuts
+// between a few fixed scenes. Scores are mean absolute channel differences.
+function motionSheet(overview: Sample[], candidates: Midpoint[]): GifMotion | undefined {
+  if (candidates.length < 9) return;
+  const distance = (a: Sample, b: Sample) => changeScore(a.rgb, b.rgb, 0) / a.rgb.length;
+  const ranked = candidates.map(mid => ({
+    mid, score: Math.min(...overview.map(other => distance(mid, other))),
+  }));
+  const selected: Midpoint[] = [];
+  while (selected.length < 9) {
+    const best = ranked.reduce((a, b) => a.score >= b.score ? a : b);
+    if (best.score < 12) return;
+    selected.push(best.mid);
+    for (const entry of ranked) entry.score = Math.min(entry.score, distance(entry.mid, best.mid));
+  }
+  selected.sort((a, b) => a.frame - b.frame);
+  const { width, height } = selected[0]!.tile;
+  const sheet = new PNG({ width: 3 * width + 2 * GUTTER, height: 3 * height + 2 * GUTTER });
+  sheet.data.fill(255);
+  selected.forEach(({ tile }, i) => {
+    PNG.bitblt(tile, sheet, 0, 0, width, height, i % 3 * (width + GUTTER), Math.floor(i / 3) * (height + GUTTER));
+  });
+  return {
+    png: PNG.sync.write(sheet, { colorType: 2, filterType: 0 }),
+    overviewFrames: overview.map(s => s.frame),
+    detailFrames: selected.map(s => s.frame),
+  };
+}
+
+function renderGifPreview(bytes: Uint8Array): GifPreview | undefined {
   if (bytes.length < 14 || bytes.length > MAX_INPUT_BYTES) return undefined;
   const gif = new GifReader(bytes);
   const { width, height } = gif;
@@ -134,17 +188,19 @@ function renderGifPreview(bytes: Uint8Array): Buffer | undefined {
   const background = backgroundColor(bytes);
   if (background && frames[0]!.transparent_index === null) canvas.fill(background);
   let previous: Buffer | undefined;
-  function paint(slot: number): void {
+  const overview: Sample[] = [];
+  const midpoints: Midpoint[] = [];
+  function paint(slot: number, target = sheet): void {
     const left = (slot % grid) * (tileWidth + GUTTER);
     const top = Math.floor(slot / grid) * (tileHeight + GUTTER);
     for (let y = 0; y < tileHeight; y++) {
-      let dst = ((top + y) * sheet.width + left) * 4;
+      let dst = ((top + y) * target.width + left) * 4;
       const row = Math.floor(y * height / tileHeight) * width;
       for (let x = 0; x < tileWidth; x++, dst += 4) {
         const src = (row + Math.floor(x * width / tileWidth)) * 4;
         // A better candidate can replace an earlier, opaque tile.
-        if (canvas[src + 3]) sheet.data.writeUInt32LE(canvas.readUInt32LE(src), dst);
-        else sheet.data.writeUInt32LE(0xffffffff, dst);
+        if (canvas[src + 3]) target.data.writeUInt32LE(canvas.readUInt32LE(src), dst);
+        else target.data.writeUInt32LE(0xffffffff, dst);
       }
     }
   }
@@ -165,6 +221,7 @@ function renderGifPreview(bytes: Uint8Array): Buffer | undefined {
       if (grid === 3) {
         while (slot < 9 && Math.round(slot * (samples - 1) / 8) === candidate) paint(slot++);
       } else if (candidate === samples - 1) {
+        overview[15] = { frame: index + 1, rgb: signature(canvas, width, height) };
         paint(15);
       } else {
         // Reserve both endpoints and divide the interior into 14 nonempty
@@ -176,10 +233,18 @@ function renderGifPreview(bytes: Uint8Array): Buffer | undefined {
           bestScore = -1;
         }
         const current = signature(canvas, width, height);
+        // Only keep one additional downscaled tile per window. No second
+        // decode pass or unbounded list of full resolution frames.
+        if (samples >= 30 && next > 0 && candidate === 1 + Math.floor((next - 0.5) * (samples - 2) / 14)) {
+          const tile = new PNG({ width: tileWidth, height: tileHeight });
+          paint(0, tile);
+          midpoints.push({ frame: index + 1, rgb: current, tile });
+        }
         const score = anchor ? changeScore(current, anchor, frame.delay) : 0;
         if (score > bestScore) {
           bestScore = score;
           winner = current;
+          overview[slot] = { frame: index + 1, rgb: current };
           paint(slot);
         }
       }
@@ -191,18 +256,41 @@ function renderGifPreview(bytes: Uint8Array): Buffer | undefined {
       previous!.copy(canvas);
     }
   }
-  return PNG.sync.write(sheet, { colorType: 2, filterType: 0 });
+  return {
+    overview: PNG.sync.write(sheet, { colorType: 2, filterType: 0 }),
+    motion: motionSheet(overview, midpoints),
+  };
 }
 
-/** The derivative shares the original GIF's hash, and never participates in deduplication. */
-export function cachedGifPreview(dir: string, hash: string, bytes: Uint8Array): Buffer | undefined {
-  if (!/^[a-f0-9]{64}$/.test(hash) || !isGif(bytes)) return undefined;
-  const path = join(dir, `${hash}.v${GIF_PREVIEW_VERSION}.gif-preview.png`);
-  let preview: Buffer | undefined;
+function readMotion(path: string): GifMotion | undefined {
+  if (!existsSync(path)) return;
   try {
-    if (existsSync(path)) return readFileSync(path);
+    const { overviewFrames, detailFrames, png } = JSON.parse(readFileSync(path, 'utf8'));
+    const valid = (frames: unknown, count: number) => Array.isArray(frames) && frames.length === count
+      && frames.every(n => Number.isInteger(n) && n >= 1 && n <= MAX_FRAMES);
+    if (!valid(overviewFrames, 16) || !valid(detailFrames, 9) || typeof png !== 'string') return;
+    const bytes = Buffer.from(png, 'base64');
+    if (bytes.readUInt32BE(0) === 0x89504e47) return { overviewFrames, detailFrames, png: bytes };
+  } catch {
+    // The main sheet remains usable if the optional detail file is damaged.
+  }
+}
+
+/** Both sheets share the original GIF's hash and never participate in deduplication. */
+export function cachedGifPreview(dir: string, hash: string, bytes: Uint8Array): GifPreview | undefined {
+  if (!/^[a-f0-9]{64}$/.test(hash) || !isGif(bytes)) return undefined;
+  const stem = join(dir, `${hash}.v${GIF_PREVIEW_VERSION}`);
+  const path = stem + '.gif-preview.png';
+  const extraPath = stem + '.gif-motion.json';
+  let preview: GifPreview | undefined;
+  try {
+    if (existsSync(path)) return { overview: readFileSync(path), motion: readMotion(extraPath) };
     preview = renderGifPreview(bytes);
-    if (preview) writeFileSync(path, preview);
+    if (preview?.motion) {
+      const { png, ...frames } = preview.motion;
+      writeFileSync(extraPath, JSON.stringify({ ...frames, png: png.toString('base64') }));
+    }
+    if (preview) writeFileSync(path, preview.overview);
   } catch {
     // Bad GIF data or an unavailable preview file must not prevent delivery of the original.
   }

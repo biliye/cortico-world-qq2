@@ -5,6 +5,7 @@ import { GifWriter } from 'omggif';
 import { PNG } from 'pngjs';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { cachedGifPreview } from '../src/gif-preview.ts';
+import { movingGif } from './helpers/gif.ts';
 
 let dir: string;
 const hash = 'a'.repeat(64);
@@ -20,7 +21,7 @@ function animation(size: number, draw: (w: GifWriter) => void): Buffer {
 }
 
 function tiles(bytes: Buffer, edge = 8, x = 0, y = 0): number[] {
-  const png = PNG.sync.read(cachedGifPreview(dir, hash, bytes)!);
+  const png = PNG.sync.read(cachedGifPreview(dir, hash, bytes)!.overview);
   expect([png.width, png.height]).toEqual([4 * edge + 9, 4 * edge + 9]);
   return Array.from({ length: 16 }, (_, i) => {
     const row = Math.floor(i / 4) * (edge + 3) + y;
@@ -86,6 +87,36 @@ it('相同幅度的变化优先取停留较久的画面', () => {
     }
   });
   expect(tiles(gif)[1]).toBe(palette[2]);
+});
+
+it('大幅移动额外投一张按帧号排序的九宫图，像素与总览不重复，读缓存保持一致', () => {
+  const gif = movingGif();
+  const preview = cachedGifPreview(dir, hash, gif)!;
+  const motion = preview.motion!;
+  const png = PNG.sync.read(motion.png);
+  expect([png.width, png.height]).toEqual([342, 30]);
+  expect(motion.detailFrames).toHaveLength(9);
+  expect(new Set([...motion.overviewFrames, ...motion.detailFrames]).size).toBe(25);
+  expect(motion.detailFrames).toEqual([...motion.detailFrames].sort((a, b) => a - b));
+  motion.detailFrames.forEach((frame, i) => {
+    const offset = Math.floor(i / 3) * 11 * png.width + i % 3 * 115;
+    expect(png.data[(offset + frame - 1) * 4]).toBe(255);
+    expect(png.data[(offset + frame - 2) * 4]).toBe(0);
+  });
+  expect(cachedGifPreview(dir, hash, gif)).toEqual(preview);
+});
+
+it.each([0, 15])('静止或轻微变化只投总览（对比度 %i）', contrast => {
+  const preview = cachedGifPreview(dir, hash, movingGif(contrast))!;
+  expect(preview.overview).toBeDefined();
+  expect(preview.motion).toBeUndefined();
+});
+
+it('反复切换两幅画面不补重复帧', () => {
+  const gif = animation(8, w => {
+    for (let i = 0; i < 100; i++) w.addFrame(0, 0, 8, 8, Array(64).fill(i % 2));
+  });
+  expect(cachedGifPreview(dir, hash, gif)!.motion).toBeUndefined();
 });
 
 it('超过帧数上限时保留原有兜底', () => {
